@@ -2,7 +2,7 @@
 import type { HoldingRow } from '~/types/snapshot'
 import { stabilizeRows } from '~/utils/stableRowOrder'
 import { createStatusDebouncer } from '~/utils/alertBoard'
-import { fmtBuyDistance, fmtNum, fmtSignedPct, fmtSignalClock, stockLabel } from '~/utils/format'
+import { fmtBuyDistance, fmtNum, fmtSignedPct, fmtSignalClock, stockLabel, priceDigits } from '~/utils/format'
 import { baiduStockUrl } from '~/utils/stockLink'
 import { resolveSignalVisual, collectLegendIds } from '~/composables/useSignalVisual'
 import { strategyBookSingleReturn } from '~/utils/strategyBookReturn'
@@ -430,13 +430,17 @@ function fmtReturnPct(value: unknown): string {
 
 function tradeIncomeTitle(r: HoldingRow): string {
   if (r.收益账本 === 'strategy16_database' && Number(r.策略虚拟股数) > 0) {
-    return `本次买入 ${fmtNum(r.策略入场价, 2)}，数据库估值价 ${fmtNum(r.策略估值价格, 2)}；剩余浮盈 ${fmtNum(r.本轮浮动盈亏, 2)}。综合本轮盈亏 ${fmtNum(r.综合单笔收入, 2)}，包含已分批卖出收益。`
+    return `本次买入 ${fmtNum(r.策略入场价, rowDigits(r))}，数据库估值价 ${fmtNum(r.策略估值价格, rowDigits(r))}；剩余浮盈 ${fmtNum(r.本轮浮动盈亏, 2)}。综合本轮盈亏 ${fmtNum(r.综合单笔收入, 2)}，包含已分批卖出收益。`
   }
   const source = r.综合单笔来源 === 'database_strategy_cycle' ? '数据库策略本轮交易' : r.综合单笔来源 === 'trades_jsonl_cycle' ? '纸面实际成交' : '策略回测成交'
   const pnl = asNum(r.综合单笔收入)
   const base = asNum(r.综合单笔成本额)
   if (pnl == null || base == null) return '尚无完整的整笔成交成本和盈亏记录'
   return `${source}：整笔盈亏 ${fmtNum(pnl, 2)} / 买入成本额 ${fmtNum(base, 2)}；含分批卖出和剩余持仓浮盈`
+}
+
+function rowDigits(r: HoldingRow): number {
+  return r['价位小数'] ?? priceDigits(r.代码, r.名称)
 }
 </script>
 
@@ -608,25 +612,25 @@ function tradeIncomeTitle(r: HoldingRow): string {
               <td v-if="!hideBuyDistance" class="sensitive whitespace-nowrap px-3 py-1.5 align-middle tabular-nums">
                 {{ fmtBuyDistance(r.现价, r.买入侧价 ?? r.买点) }}
               </td>
-              <td class="sensitive whitespace-nowrap px-3 py-1.5 align-middle">{{ r.阈值就绪 ? fmtNum(r.开盘, r['价位小数'] ?? 2) : (r.竞价参考 != null ? fmtNum(r.竞价参考, r['价位小数'] ?? 2) : '待9:25') }}</td>
-              <td class="sensitive whitespace-nowrap px-3 py-1.5 align-middle font-semibold">{{ fmtNum(r.现价, r['价位小数'] ?? 2) }}</td>
+              <td class="sensitive whitespace-nowrap px-3 py-1.5 align-middle">{{ r.阈值就绪 ? fmtNum(r.开盘, rowDigits(r)) : (r.竞价参考 != null ? fmtNum(r.竞价参考, rowDigits(r)) : '待9:25') }}</td>
+              <td class="sensitive whitespace-nowrap px-3 py-1.5 align-middle font-semibold">{{ fmtNum(r.现价, rowDigits(r)) }}</td>
               <td
                 class="sensitive whitespace-nowrap px-3 py-1.5 align-middle tabular-nums"
                 title="行情 dayHigh"
-              >{{ fmtNum(r.今日最高 ?? r.最高, r['价位小数'] ?? 2) }}</td>
+              >{{ fmtNum(r.今日最高 ?? r.最高, rowDigits(r)) }}</td>
               <template v-if="tradeSidesAfterDayHigh">
               <td
                 class="sensitive whitespace-nowrap px-3 py-1.5 align-middle"
-                :title="r.已触发因子侧 === '买入' && r.已触发因子价 != null ? `上次 ${fmtNum(r.已触发因子价, r['价位小数'] ?? 2)}` : undefined"
+                :title="r.已触发因子侧 === '买入' && r.已触发因子价 != null ? `上次 ${fmtNum(r.已触发因子价, rowDigits(r))}` : undefined"
               >
-                <span v-if="r.阈值就绪" class="font-semibold text-up">{{ fmtNum(r.买入侧价 ?? r.买点, r['价位小数'] ?? 2) }}</span>
+                <span v-if="r.阈值就绪" class="font-semibold text-up">{{ fmtNum(r.买入侧价 ?? r.买点, rowDigits(r)) }}</span>
                 <span v-else class="text-ui-text-3">-</span>
               </td>
               <td
                 class="sensitive whitespace-nowrap px-3 py-1.5 align-middle"
-                :title="r.未触发因子侧 === '卖出' && r.未触发因子价 != null ? `止损 ${fmtNum(r.未触发因子价, r['价位小数'] ?? 2)}` : undefined"
+                :title="r.未触发因子侧 === '卖出' && r.未触发因子价 != null ? `止损 ${fmtNum(r.未触发因子价, rowDigits(r))}` : undefined"
               >
-                <span v-if="r.阈值就绪" class="font-semibold text-down">{{ fmtNum(r.卖出侧价 ?? r.止损, r['价位小数'] ?? 2) }}</span>
+                <span v-if="r.阈值就绪" class="font-semibold text-down">{{ fmtNum(r.卖出侧价 ?? r.止损, rowDigits(r)) }}</span>
                 <span v-else class="text-ui-text-3">-</span>
               </td>
               </template>
@@ -634,7 +638,7 @@ function tradeIncomeTitle(r: HoldingRow): string {
                 v-if="!hidePositionHigh"
                 class="sensitive whitespace-nowrap px-3 py-1.5 align-middle tabular-nums"
                 :title="r.持仓最高时间 ? `peak_high @ ${r.持仓最高时间}` : 'positions.peak_high'"
-              >{{ fmtNum(r.持仓最高 ?? r.峰值, r['价位小数'] ?? 2) }}</td>
+              >{{ fmtNum(r.持仓最高 ?? r.峰值, rowDigits(r)) }}</td>
               <td v-if="!dayChangeAfterName" class="sensitive whitespace-nowrap px-3 py-1.5 align-middle">
                 <ChgText :chg="r.当日涨幅">{{ fmtSignedPct(r.当日涨幅) }}</ChgText>
               </td>
@@ -653,22 +657,22 @@ function tradeIncomeTitle(r: HoldingRow): string {
               <template v-if="!tradeSidesAfterDayHigh">
               <td
                 class="sensitive whitespace-nowrap px-3 py-1.5 align-middle"
-                :title="r.已触发因子侧 === '买入' && r.已触发因子价 != null ? `上次 ${fmtNum(r.已触发因子价, r['价位小数'] ?? 2)}` : undefined"
+                :title="r.已触发因子侧 === '买入' && r.已触发因子价 != null ? `上次 ${fmtNum(r.已触发因子价, rowDigits(r))}` : undefined"
               >
-                <span v-if="r.阈值就绪" class="font-semibold text-up">{{ fmtNum(r.买入侧价 ?? r.买点, r['价位小数'] ?? 2) }}</span>
+                <span v-if="r.阈值就绪" class="font-semibold text-up">{{ fmtNum(r.买入侧价 ?? r.买点, rowDigits(r)) }}</span>
                 <span v-else class="text-ui-text-3">-</span>
               </td>
               <td
                 class="sensitive whitespace-nowrap px-3 py-1.5 align-middle"
-                :title="r.未触发因子侧 === '卖出' && r.未触发因子价 != null ? `止损 ${fmtNum(r.未触发因子价, r['价位小数'] ?? 2)}` : undefined"
+                :title="r.未触发因子侧 === '卖出' && r.未触发因子价 != null ? `止损 ${fmtNum(r.未触发因子价, rowDigits(r))}` : undefined"
               >
-                <span v-if="r.阈值就绪" class="font-semibold text-down">{{ fmtNum(r.卖出侧价 ?? r.止损, r['价位小数'] ?? 2) }}</span>
+                <span v-if="r.阈值就绪" class="font-semibold text-down">{{ fmtNum(r.卖出侧价 ?? r.止损, rowDigits(r)) }}</span>
                 <span v-else class="text-ui-text-3">-</span>
               </td>
               </template>
               <td
                 class="whitespace-nowrap px-3 py-1.5 align-middle"
-                :title="r.因子价 != null ? `${r.因子侧 === '卖出' ? '卖出侧' : r.因子侧 === '买入' ? '买入侧' : '参考'} ${fmtNum(r.因子价, r['价位小数'] ?? 2)}` : undefined"
+                :title="r.因子价 != null ? `${r.因子侧 === '卖出' ? '卖出侧' : r.因子侧 === '买入' ? '买入侧' : '参考'} ${fmtNum(r.因子价, rowDigits(r))}` : undefined"
               >{{ r.因子侧 || '-' }}</td>
               <td class="whitespace-nowrap px-3 py-1.5 align-middle">
                 <div

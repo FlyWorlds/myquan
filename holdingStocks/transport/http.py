@@ -387,6 +387,31 @@ def build_watch_request_handler(
                     self._send_json({"error": "strategy2 sectors unavailable", "detail": str(exc)}, status=500)
                 return
 
+            if path == "/api/strategy2/chan-analysis":
+                try:
+                    from strategy2_watch import get_chan_analysis_chart_data
+
+                    query = parse_qs(urlparse(self.path).query)
+                    symbol = str(query.get("symbol", [""])[0] or query.get("code", [""])[0])
+                    period = str(query.get("period", ["daily"])[0])
+                    self._send_json(get_chan_analysis_chart_data(symbol, period))
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "chan analysis unavailable", "detail": str(exc)}, status=500)
+                return
+
+            if path == "/api/strategy2/stock-quote":
+                try:
+                    from strategy2_watch import fetch_tx_quote_summary, parse_chan_symbol
+
+                    query = parse_qs(urlparse(self.path).query)
+                    q = str(query.get("query", [""])[0] or query.get("code", [""])[0])
+                    symbol, market, code = parse_chan_symbol(q)
+                    quote = fetch_tx_quote_summary(symbol)
+                    self._send_json({"status": "ok", **quote})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "stock quote unavailable", "detail": str(exc)}, status=500)
+                return
+
             if path == "/api/strategy38/payload":
                 try:
                     from strategy38_watch import get_strategy38_watch_payload
@@ -445,6 +470,24 @@ def build_watch_request_handler(
             if path == "/api/market-radar":
                 from market_radar import SERVICE
                 self._send_json(SERVICE.get(force=(parse_qs(urlparse(self.path).query).get('refresh') == ['1'])))
+                return
+            if path == "/api/limit-down/backtest":
+                try:
+                    from limit_down_service import get_limit_down_backtest_report
+                    query = parse_qs(urlparse(self.path).query)
+                    timeframe = (query.get("timeframe") or ["since_2023"])[0]
+                    self._send_json(get_limit_down_backtest_report(timeframe=timeframe))
+                except Exception as exc:
+                    self._send_json({"error": "limit down backtest unavailable", "detail": str(exc)}, status=500)
+                return
+            if path == "/api/limit-down/stock-history":
+                try:
+                    from limit_down_service import get_single_stock_history_backtest
+                    query = parse_qs(urlparse(self.path).query)
+                    code = (query.get("code") or query.get("symbol") or [""])[0]
+                    self._send_json(get_single_stock_history_backtest(code))
+                except Exception as exc:
+                    self._send_json({"error": "stock limit down history unavailable", "detail": str(exc)}, status=500)
                 return
             if path == "/api/holdings/state":
                 try:
@@ -582,6 +625,11 @@ def build_watch_request_handler(
 
                 self._send_json(snap)
                 return
+
+            if path.startswith("/api/"):
+                self._send_json({"error": "not_found", "message": f"API endpoint not found: {path}"}, status=404)
+                return
+
             ui_file = self._resolve_ui_file(path)
             if ui_file is not None:
                 self._serve_path(ui_file)

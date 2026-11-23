@@ -228,6 +228,8 @@ def analyze_chan_pattern(
     today_str = str(last_row["date"])[:10]
 
     last_dt = pd.to_datetime(df["date"].iloc[-1]).tz_localize(None)
+    digits = 3 if is_etf_code(symbol, name) else 2
+    last_price = round(last_price, digits)
 
     # 工具函数：计算某一段K线区间内的负MACD绿柱绝对值累加面积
     def calc_macd_green_area(start_dt: pd.Timestamp, end_dt: pd.Timestamp) -> float:
@@ -238,6 +240,11 @@ def analyze_chan_pattern(
         neg = sub[sub < 0]
         return float(neg.abs().sum()) if len(neg) else 0.001
 
+    # 大级别位置安全检查 (近120日区间过滤高位见顶砸盘的假2买)
+    lookback = df.iloc[-120:] if len(df) >= 120 else df
+    range_high = float(lookback["high"].max())
+    range_low = float(lookback["low"].min())
+
     # 0. 优先检查正在形成中的最新结构（即时预2买 / 1买放量反弹中）
     # 当 bis[-1] 为 1买后的向上反弹笔，bis[-2] 为底背驰 1买下跌笔时：
     if len(bis) >= 2 and bis[-1].direction == Direction.Up and bis[-2].direction == Direction.Down:
@@ -247,71 +254,77 @@ def analyze_chan_pattern(
         p_rebound = float(bi_rebound1.high)
         dt_buy1 = bi_drop_buy1.fx_b.dt.strftime("%Y-%m-%d")
 
-        # 时效性铁律：反弹笔见顶距今不得超过 15 个自然日，避免过期形态误报
-        days_since_rebound = (last_dt - bi_rebound1.fx_b.dt).days
-        if days_since_rebound <= 15:
-            early_drops = [b for b in bis[:-2] if b.direction == Direction.Down]
-            if early_drops:
-                area_b = calc_macd_green_area(bi_drop_buy1.fx_a.dt, bi_drop_buy1.fx_b.dt)
-                max_early_area = max(calc_macd_green_area(b.fx_a.dt, b.fx_b.dt) for b in early_drops)
-                div_ratio = round(area_b / max(max_early_area, 0.001), 2)
-                min_early_low = min(b.low for b in early_drops)
+        # 高位见顶过滤：1买低点若处于近半年高位区（>65%），则属于高位向下砸盘，严禁当做底部2买
+        if range_high > range_low * 1.08:
+            if (p_buy1 - range_low) / max(range_high - range_low, 1e-4) > 0.65:
+                pass
+            else:
+                # 时效性铁律：反弹笔见顶距今不得超过 15 个自然日，避免过期形态误报
+                days_since_rebound = (last_dt - bi_rebound1.fx_b.dt).days
+                if days_since_rebound <= 15:
+                    early_drops = [b for b in bis[:-2] if b.direction == Direction.Down]
+                    if early_drops:
+                        area_b = calc_macd_green_area(bi_drop_buy1.fx_a.dt, bi_drop_buy1.fx_b.dt)
+                        max_early_area = max(calc_macd_green_area(b.fx_a.dt, b.fx_b.dt) for b in early_drops)
+                        div_ratio = round(area_b / max(max_early_area, 0.001), 2)
+                        min_early_low = min(b.low for b in early_drops)
 
-                # 条件：出中枢破新低（或极度接近前低双底）且 MACD 绿柱动能底背驰（Sb < Sa * 0.88）
-                if p_buy1 <= min_early_low * 1.03 and div_ratio <= 0.88:
-                    # 检查反弹笔顶点之后的最新 K 线回调走势
-                    recent_bars = df[pd.to_datetime(df["date"]).dt.tz_localize(None) >= bi_rebound1.fx_b.dt]
-                    if not recent_bars.empty:
-                        pullback_low = float(recent_bars["low"].min())
-                        pullback_row = recent_bars.loc[recent_bars["low"] == pullback_low].iloc[0]
-                        pullback_dt = str(pullback_row["date"])[:10]
-                    else:
-                        pullback_low = p_buy1
-                        pullback_dt = dt_buy1
+                        # 条件：出中枢破新低（或极度接近前低双底）且 MACD 绿柱动能底背驰（Sb < Sa * 0.88）
+                        if p_buy1 <= min_early_low * 1.03 and div_ratio <= 0.88:
+                            # 检查反弹笔顶点之后的最新 K 线回调走势
+                            recent_bars = df[pd.to_datetime(df["date"]).dt.tz_localize(None) >= bi_rebound1.fx_b.dt]
+                            if not recent_bars.empty:
+                                pullback_low = float(recent_bars["low"].min())
+                                pullback_row = recent_bars.loc[recent_bars["low"] == pullback_low].iloc[0]
+                                pullback_dt = str(pullback_row["date"])[:10]
+                            else:
+                                pullback_low = p_buy1
+                                pullback_dt = dt_buy1
 
-                    # 铁律：回调低点严格不跌破 1买低点（低点抬高），且当前价格未跌破回调低点！
-                    if pullback_low >= p_buy1 and last_price >= pullback_low and p_rebound > p_buy1 * 1.02:
-                        retracement = (p_rebound - pullback_low) / max(p_rebound - p_buy1, 1e-6)
-                        # 如果已有明显回调企稳（至少回调且不深踩超过88%）
-                        if 0.05 <= retracement <= 0.88:
-                            stop_px = round(min(pullback_low * 0.985, last_price * 0.95), 2)
-                            return ChanPatternResult(
-                                code=symbol,
-                                name=name,
-                                is_sector=is_sector,
-                                pattern="buy2_prime",
-                                pattern_label="🔥 类2买确认 (放量不破前低)",
-                                last_price=last_price,
-                                change_pct=change_pct,
-                                buy1_price=p_buy1,
-                                buy1_date=dt_buy1,
-                                rebound_high=p_rebound,
-                                pullback_low=pullback_low,
-                                pullback_date=pullback_dt,
-                                stop_loss=stop_px,
-                                divergence_ratio=div_ratio,
-                                details=f"1买低点{p_buy1:.2f}反弹至{p_rebound:.2f}，回踩低点{pullback_low:.2f}不破前低，现展开类2买主升",
-                                updated_at=today_str,
-                            )
-                        elif retracement < 0.05:
-                            # 刚反弹尚未回调，属于 1买放量反弹中，观察等待回调
-                            return ChanPatternResult(
-                                code=symbol,
-                                name=name,
-                                is_sector=is_sector,
-                                pattern="buy1",
-                                pattern_label="🌱 1买放量反弹中 (观察等待回踩出类2买)",
-                                last_price=last_price,
-                                change_pct=change_pct,
-                                buy1_price=p_buy1,
-                                buy1_date=dt_buy1,
-                                rebound_high=p_rebound,
-                                pullback_low=p_buy1,
-                                stop_loss=round(min(p_buy1 * 0.97, last_price * 0.95), 2),
-                                divergence_ratio=div_ratio,
-                                details=f"出中枢下跌背驰（MACD面积比{div_ratio}），在{p_buy1:.2f}确立1买放量反弹，等待回调形成类2买",
-                                updated_at=today_str,
-                            )
+                            # 铁律：回调低点严格不跌破 1买低点（低点抬高），且当前价格未跌破回调低点！
+                            if pullback_low >= p_buy1 and last_price >= pullback_low and p_rebound > p_buy1 * 1.02:
+                                retracement = (p_rebound - pullback_low) / max(p_rebound - p_buy1, 1e-6)
+                                # 如果已有明显回调洗盘 (10%~85%)，且最新K线收阳或止跌企稳
+                                is_stabilized = (last_row["close"] >= last_row["open"]) or (last_price >= pullback_low * 1.01)
+                                if 0.10 <= retracement <= 0.85 and is_stabilized:
+                                    stop_px = round(min(pullback_low * 0.985, last_price * 0.95), digits)
+                                    return ChanPatternResult(
+                                        code=symbol,
+                                        name=name,
+                                        is_sector=is_sector,
+                                        pattern="buy2_prime",
+                                        pattern_label="🔥 类2买确认 (放量不破前低)",
+                                        last_price=last_price,
+                                        change_pct=change_pct,
+                                        buy1_price=round(p_buy1, digits),
+                                        buy1_date=dt_buy1,
+                                        rebound_high=round(p_rebound, digits),
+                                        pullback_low=round(pullback_low, digits),
+                                        pullback_date=pullback_dt,
+                                        stop_loss=stop_px,
+                                        divergence_ratio=div_ratio,
+                                        details=f"1买低点{p_buy1:.{digits}f}反弹至{p_rebound:.{digits}f}，回踩低点{pullback_low:.{digits}f}不破前低，现展开类2买主升",
+                                        updated_at=today_str,
+                                    )
+                                elif retracement < 0.10:
+                                    # 刚反弹尚未回调，属于 1买放量反弹中，观察等待回调
+                                    return ChanPatternResult(
+                                        code=symbol,
+                                        name=name,
+                                        is_sector=is_sector,
+                                        pattern="buy1",
+                                        pattern_label="🌱 1买放量反弹中 (观察等待回踩出类2买)",
+                                        last_price=last_price,
+                                        change_pct=change_pct,
+                                        buy1_price=round(p_buy1, digits),
+                                        buy1_date=dt_buy1,
+                                        rebound_high=round(p_rebound, digits),
+                                        pullback_low=round(p_buy1, digits),
+                                        stop_loss=round(min(p_buy1 * 0.97, last_price * 0.95), digits),
+                                        divergence_ratio=div_ratio,
+                                        details=f"出中枢下跌背驰（MACD面积比{div_ratio}），在{p_buy1:.{digits}f}确立1买放量反弹，等待回调形成类2买",
+                                        updated_at=today_str,
+                                    )
 
     # 1. 查找笔级别已确认的类2买结构：
     # 只检查最新的结构（倒数前两笔），杜绝穿越数月匹配历史旧笔
@@ -336,6 +349,9 @@ def analyze_chan_pattern(
 
                     # 铁律：回调低点绝对不能跌破 1 买低点，且当前最新价格未跌破回调低点！
                     if p_pullback >= p_buy1 and last_price >= p_pullback and p_rebound > p_buy1 * 1.02:
+                        # 高位见顶过滤
+                        if range_high > range_low * 1.08 and (p_buy1 - range_low) / max(range_high - range_low, 1e-4) > 0.65:
+                            continue
                         early_drops = [b for b in bis[: i - 3] if b.direction == Direction.Down]
                         area_b = calc_macd_green_area(bi_drop_buy1.fx_a.dt, bi_drop_buy1.fx_b.dt)
                         max_early_area = (
@@ -345,10 +361,10 @@ def analyze_chan_pattern(
                         )
                         div_ratio = round(area_b / max(max_early_area, 0.001), 2)
 
-                        # 回调幅度：不破前低且不过度深踩
+                        # 回调幅度：不破前低且不过度深踩 (10% ~ 85%)
                         retracement = (p_rebound - p_pullback) / max(p_rebound - p_buy1, 1e-6)
-                        if retracement <= 0.88:
-                            stop_px = round(min(p_pullback * 0.985, last_price * 0.95), 2)
+                        if 0.10 <= retracement <= 0.85:
+                            stop_px = round(min(p_pullback * 0.985, last_price * 0.95), digits)
                             return ChanPatternResult(
                                 code=symbol,
                                 name=name,
@@ -357,14 +373,14 @@ def analyze_chan_pattern(
                                 pattern_label="🔥 类2买确认 (放量不破前低)",
                                 last_price=last_price,
                                 change_pct=change_pct,
-                                buy1_price=p_buy1,
+                                buy1_price=round(p_buy1, digits),
                                 buy1_date=bi_drop_buy1.fx_b.dt.strftime("%Y-%m-%d"),
-                                rebound_high=p_rebound,
-                                pullback_low=p_pullback,
+                                rebound_high=round(p_rebound, digits),
+                                pullback_low=round(p_pullback, digits),
                                 pullback_date=bi_pullback.fx_b.dt.strftime("%Y-%m-%d"),
                                 stop_loss=stop_px,
                                 divergence_ratio=div_ratio,
-                                details=f"1买低点{p_buy1:.2f}反弹至{p_rebound:.2f}，回踩低点{p_pullback:.2f}不破前低，现展开类2买主升",
+                                details=f"1买低点{p_buy1:.{digits}f}反弹至{p_rebound:.{digits}f}，回踩低点{p_pullback:.{digits}f}不破前低，现展开类2买主升",
                                 updated_at=today_str,
                             )
 
@@ -392,13 +408,13 @@ def analyze_chan_pattern(
                             pattern_label="🌱 1买初成 (底背驰确立·筑底观察)",
                             last_price=last_price,
                             change_pct=change_pct,
-                            buy1_price=p_buy1,
+                            buy1_price=round(p_buy1, digits),
                             buy1_date=drop_bi.fx_b.dt.strftime("%Y-%m-%d"),
-                            rebound_high=round(last_price, 2),
-                            pullback_low=p_buy1,
-                            stop_loss=round(min(p_buy1 * 0.97, last_price * 0.95), 2),
+                            rebound_high=round(last_price, digits),
+                            pullback_low=round(p_buy1, digits),
+                            stop_loss=round(min(p_buy1 * 0.97, last_price * 0.95), digits),
                             divergence_ratio=div_ratio,
-                            details=f"出中枢下跌背驰（MACD面积比{div_ratio}），在{p_buy1:.2f}形成1买底分型，观察等待类2买回调",
+                            details=f"出中枢下跌背驰（MACD面积比{div_ratio}），在{p_buy1:.{digits}f}形成1买底分型，观察等待类2买回调",
                             updated_at=today_str,
                         )
 
@@ -728,12 +744,52 @@ def get_strategy2_chart_data(code: str, name: str = "", is_sector: bool = False)
     }
 
 
+def _fetch_benchmark_daily(start_date: str = "", end_date: str = "") -> pd.DataFrame:
+    """获取中证全指 (sh000985) 日线行情与走势对齐。"""
+    import urllib.request
+    try:
+        url = "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000985,day,,,640,qfq"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode())
+            day_data = data.get("data", {}).get("sh000985", {}).get("day", [])
+            rows = []
+            for d in day_data:
+                rows.append({
+                    "date": str(d[0])[:10],
+                    "open": float(d[1]),
+                    "close": float(d[2]),
+                    "high": float(d[3]),
+                    "low": float(d[4]),
+                })
+            if rows:
+                df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+                if start_date:
+                    df = df[df["date"] >= start_date]
+                if end_date:
+                    df = df[df["date"] <= end_date]
+                return df.reset_index(drop=True)
+    except Exception as e:
+        print(f"[STRATEGY2] 获取中证全指K线失败: {e}")
+    try:
+        import akshare as ak
+        df = ak.stock_zh_index_daily(symbol="sh000985")
+        df["date"] = pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d")
+        if start_date:
+            df = df[df["date"] >= start_date]
+        if end_date:
+            df = df[df["date"] <= end_date]
+        return df.sort_values("date").reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+
 def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
-    """策略二·缠论类2买与1买策略历史回测引擎。"""
+    """策略二·缠论类2买与1买策略历史回测引擎（含中证全指对比与风控优化）。"""
     universe = params.get("universe", "sectors")
     concept_name = params.get("concept_name", "半导体")
-    take_profit = float(params.get("take_profit_pct", 0.15))
-    stop_loss = float(params.get("stop_loss_pct", 0.05))
+    take_profit = abs(float(params.get("take_profit_pct", params.get("take_profit", 0.15))))
+    stop_loss = abs(float(params.get("stop_loss_pct", params.get("stop_loss", 0.05))))
     max_hold_days = int(params.get("max_hold_days", 25))
 
     # 时间范围解析与规范化 (支持自由设定回测起止日期)
@@ -751,15 +807,36 @@ def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
         start_pd = pd.to_datetime(raw_start) if raw_start else (end_pd - pd.Timedelta(days=365))
     except Exception:
         start_pd = end_pd - pd.Timedelta(days=365)
+
+    # 全局铁律：限制数据最早为 2024-01-01 之后，提升拉取与计算性能
+    min_global_start = pd.Timestamp("2024-01-01")
+    if start_pd < min_global_start:
+        start_pd = min_global_start
     start_date_str = start_pd.strftime("%Y-%m-%d")
 
     # 异常倒置纠偏
     if start_pd > end_pd:
-        start_pd, end_pd = end_pd - pd.Timedelta(days=180), end_pd
+        start_pd, end_pd = max(end_pd - pd.Timedelta(days=180), min_global_start), end_pd
         start_date_str = start_pd.strftime("%Y-%m-%d")
         end_date_str = end_pd.strftime("%Y-%m-%d")
 
-    # 标的确定
+    # 1. 获取基准中证全指 (sh000985) 同期走势
+    bench_df = _fetch_benchmark_daily(start_date_str, end_date_str)
+    bench_ret = 0.0
+    bench_max_dd = 0.0
+    if not bench_df.empty and len(bench_df) >= 2:
+        bench_ret = round((float(bench_df["close"].iloc[-1]) / float(bench_df["open"].iloc[0]) - 1.0) * 100, 2)
+        pk_b = float(bench_df["close"].iloc[0])
+        for cp in bench_df["close"]:
+            cp = float(cp)
+            if cp > pk_b:
+                pk_b = cp
+            cur_dd = (pk_b - cp) / pk_b * 100.0
+            if cur_dd > bench_max_dd:
+                bench_max_dd = cur_dd
+        bench_max_dd = round(bench_max_dd, 1)
+
+    # 2. 标的确定
     if universe == "sectors":
         symbols = CORE_SECTORS[:10]
         is_sector = True
@@ -807,6 +884,8 @@ def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
         buy_date = ""
         hold_days = 0
         current_stop = 0.0
+        peak_price = 0.0
+        cooldown_until_idx = 0
 
         for idx in range(45, len(df)):
             sub_df = df.iloc[:idx].copy()
@@ -821,6 +900,9 @@ def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
                 # 只有当开盘日期处于用户选定的回测时间区间 [start_date, end_date] 内才开仓
                 if curr_dt < start_date_str or curr_dt > end_date_str:
                     continue
+                # 止损冷却期约束：防止同一标的在下跌途中连续无脑重复接飞刀
+                if idx < cooldown_until_idx:
+                    continue
 
                 res = analyze_chan_pattern(code, name, sub_df, is_sector=is_sector)
                 if res and res.pattern == "buy2_prime":
@@ -829,52 +911,61 @@ def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
                     buy_price = curr_open
                     buy_date = curr_dt
                     hold_days = 0
-                    # 铁律：止损位必须在买入价下方
-                    pattern_stop = res.stop_loss if (res.stop_loss and res.stop_loss < buy_price) else round(buy_price * (1 - stop_loss), 2)
-                    current_stop = min(pattern_stop, round(buy_price * (1 - 0.01), 2))
-                    # 防守下限保护：如果形态止损线过宽(超最大止损位)，则收敛至最大止损位
-                    max_stop_level = round(buy_price * (1 - stop_loss), 2)
-                    if current_stop < max_stop_level:
-                        current_stop = max_stop_level
+                    peak_price = buy_price
+                    # 科学防守线：回踩低点下方 1.5%，且设置防守下限与上限，避免过宽或买入即破位
+                    pat_stop = res.stop_loss if (res.stop_loss and res.stop_loss < buy_price) else round(buy_price * (1 - stop_loss), 2)
+                    max_stop_level = round(buy_price * (1 - max(stop_loss, 0.08)), 2)
+                    current_stop = min(max(pat_stop, max_stop_level), round(buy_price * 0.985, 2))
             else:
                 hold_days += 1
                 tp_target = round(buy_price * (1 + take_profit), 2)
+
                 exit_signal = False
                 exit_reason = ""
                 exit_price = curr_close
 
-                # 1. 严格止损检查 (风控优先)
+                # A. 开盘跳空判断 (严格基于昨日确立的防守线与止盈线，杜绝未来函数倒挂)
                 if curr_open <= current_stop:
-                    # 开盘跳空低开直接跌穿止损线，以真实开盘价割肉出场
                     exit_signal = True
-                    exit_reason = f"开盘跳空跌破止损位(¥{current_stop:.2f})"
+                    exit_reason = f"开盘跌破止损位(¥{current_stop:.2f})"
                     exit_price = curr_open
-                elif curr_low <= current_stop:
-                    # 盘中跌破防守止损线，以止损价触单平仓
-                    exit_signal = True
-                    exit_reason = f"盘中触及防守止损位(¥{current_stop:.2f})"
-                    exit_price = current_stop
-                # 2. 止盈检查
                 elif curr_open >= tp_target:
-                    # 开盘跳空高开达标止盈
                     exit_signal = True
-                    exit_reason = f"开盘高开达标止盈(+{round(take_profit * 100)}%)"
+                    exit_reason = f"开盘跳空达标止盈(+{round(take_profit * 100)}%)"
                     exit_price = curr_open
+                # B. 盘中硬止盈
                 elif curr_high >= tp_target:
-                    # 盘中冲高达标止盈
                     exit_signal = True
-                    exit_reason = f"达到止盈目标(+{round(take_profit * 100)}%)"
+                    exit_reason = f"盘中达标止盈(+{round(take_profit * 100)}%)"
                     exit_price = tp_target
-                # 3. 持仓周期上限平仓 (按配置的最大持仓天数退出)
+                # C. 盘中动态移动跟踪止盈（此前浮盈超 8% 且今日收盘从最高点回落超过 2.5% 则落袋为安）
+                elif peak_price >= buy_price * 1.08 and (peak_price - curr_close) / peak_price >= 0.025:
+                    exit_signal = True
+                    exit_reason = f"动态跟踪止盈锁定利润(+{round((curr_close - buy_price) / buy_price * 100, 1)}%)"
+                    exit_price = curr_close
+                # D. 收盘破位止损（以收盘价确认跌破防守线，避免盘中下影线探底被洗出）
+                elif curr_close <= current_stop:
+                    exit_signal = True
+                    exit_reason = "保本线平仓" if abs(current_stop - buy_price) < 1e-4 else f"收盘跌破防守止损位(¥{current_stop:.2f})"
+                    exit_price = current_stop
+                # E. 持仓周期上限平仓 (按配置的最大持仓天数退出)
                 elif hold_days >= max_hold_days:
                     exit_signal = True
                     exit_reason = f"持仓达到最大周期({max_hold_days}天)"
                     exit_price = curr_close
-                # 4. 回测到期/最后一日结算
+                # F. 回测到期/最后一日结算
                 elif idx == len(df) - 1 or curr_dt > end_date_str:
                     exit_signal = True
                     exit_reason = "回测区间截止强制平仓"
                     exit_price = curr_close
+
+                # 若今日未出场，盘后根据全天行情更新次日生效的峰值与保本止损线
+                if not exit_signal:
+                    if curr_high > peak_price:
+                        peak_price = curr_high
+                    # 动态移动保本：最高浮盈达到 +4.5% 后，次日起止损线上移至成本线，锁定本笔绝不亏钱
+                    if (peak_price - buy_price) / max(buy_price, 1e-4) >= 0.045:
+                        current_stop = max(current_stop, buy_price)
 
                 if exit_signal:
                     final_ret = round((exit_price - buy_price) / max(buy_price, 1e-4) * 100, 2)
@@ -890,6 +981,9 @@ def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
                         "exit_reason": exit_reason,
                     })
                     in_pos = False
+                    # 触发止损或亏损退出，进入 8 个交易日冷却期
+                    if final_ret <= 0 or "止损" in exit_reason:
+                        cooldown_until_idx = idx + 8
 
     win_trades = [t for t in trades if t["pnl_pct"] > 0]
     loss_trades = [t for t in trades if t["pnl_pct"] <= 0]
@@ -902,19 +996,24 @@ def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
     total_loss = abs(sum(t["pnl_pct"] for t in loss_trades))
     profit_factor = round(total_win / max(total_loss, 1e-4), 2) if trades else 1.0
 
-    # 计算真实资金曲线最大回撤
-    max_dd = 0.0
-    if trades:
-        equity_curve = [100.0]
-        for t in trades:
-            equity_curve.append(equity_curve[-1] * (1.0 + t["pnl_pct"] / 100.0))
-        peak = equity_curve[0]
-        for eq in equity_curve:
-            if eq > peak:
-                peak = eq
-            dd = (peak - eq) / peak * 100.0
-            if dd > max_dd:
-                max_dd = dd
+    # 真实 5 槽组合资产净值（每槽 20% 资金上限，避免全仓连乘放大假象）
+    portfolio_equity = [100.0]
+    sorted_trades = sorted(trades, key=lambda x: x["exit_date"])
+    for t in sorted_trades:
+        delta = portfolio_equity[-1] * (t["pnl_pct"] / 100.0) * 0.20
+        portfolio_equity.append(portfolio_equity[-1] + delta)
+    peak_port = portfolio_equity[0]
+    real_max_dd = 0.0
+    for eq in portfolio_equity:
+        if eq > peak_port:
+            peak_port = eq
+        dd = (peak_port - eq) / peak_port * 100.0
+        if dd > real_max_dd:
+            real_max_dd = dd
+
+    portfolio_return = round(portfolio_equity[-1] - 100.0, 2)
+    alpha = round(total_ret - bench_ret, 2)
+    portfolio_alpha = round(portfolio_return - bench_ret, 2)
 
     return {
         "status": "ok",
@@ -933,11 +1032,529 @@ def run_strategy2_backtest(params: dict[str, Any]) -> dict[str, Any]:
             "win_rate": win_rate,
             "avg_pnl": avg_pnl,
             "total_return": total_ret,
-            "max_drawdown": round(max_dd, 1),
+            "portfolio_return": portfolio_return,
+            "max_drawdown": round(real_max_dd, 1),
             "profit_factor": profit_factor,
             "avg_hold_days": avg_hold_days,
             "date_range": f"{start_date_str} ~ {end_date_str}",
             "max_hold_days": max_hold_days,
+            # 基准对比 (中证全指 000985)
+            "benchmark_name": "中证全指 (000985)",
+            "benchmark_return": bench_ret,
+            "benchmark_max_drawdown": bench_max_dd,
+            "alpha": alpha,
+            "portfolio_alpha": portfolio_alpha,
         },
         "trades": sorted(trades, key=lambda x: x["buy_date"], reverse=True),
     }
+
+
+def parse_chan_symbol(query: str) -> tuple[str, str, str]:
+    """解析股票代码，支持 600330, sh600330, 588170 等格式，返回 (symbol, market, code)。"""
+    q = str(query).strip().lower()
+    if q.startswith(("sh", "sz", "bj")):
+        market = q[:2]
+        code = q[2:]
+        symbol = q
+    else:
+        code = q
+        if code.startswith(("6", "5", "9")):
+            market = "sh"
+        elif code.startswith(("0", "1", "2", "3")):
+            market = "sz"
+        elif code.startswith(("4", "8")):
+            market = "bj"
+        else:
+            market = "sh"
+        symbol = f"{market}{code}"
+    return symbol, market, code
+
+
+def is_etf_code(code_or_symbol: str, name: str = "") -> bool:
+    """全局判定是否为 ETF / LOF 基金（价格保留 3 位小数）"""
+    s = str(code_or_symbol or "").strip()
+    n = str(name or "").strip()
+    if "etf" in s.lower() or "etf" in n.lower() or "lof" in s.lower() or "lof" in n.lower() or "基金" in n:
+        return True
+    import re
+    m = re.search(r"\d{6}", s)
+    if m:
+        c = m.group(0)
+        if c.startswith(("51", "56", "58", "50", "15", "16")):
+            return True
+    return False
+
+
+def fetch_tx_quote_summary(symbol: str) -> dict[str, Any]:
+    """获取最新个股或ETF的实时快照（名称、现价、涨跌幅、成交量等）。"""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    url = f"https://qt.gtimg.cn/q={symbol}"
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            content = resp.read().decode("gbk", errors="ignore")
+        if "~" in content:
+            parts = content.split("~")
+            name = parts[1] if len(parts) > 1 else symbol
+            code = parts[2] if len(parts) > 2 else symbol[2:]
+            digits = 3 if is_etf_code(code, name) else 2
+            last_price = float(parts[3]) if len(parts) > 3 and parts[3] else 0.0
+            prev_close = float(parts[4]) if len(parts) > 4 and parts[4] else 0.0
+            open_px = float(parts[5]) if len(parts) > 5 and parts[5] else 0.0
+            vol = float(parts[6]) if len(parts) > 6 and parts[6] else 0.0
+            chg_pct = float(parts[32]) if len(parts) > 32 and parts[32] else 0.0
+            high_px = float(parts[33]) if len(parts) > 33 and parts[33] else 0.0
+            low_px = float(parts[34]) if len(parts) > 34 and parts[34] else 0.0
+            turnover = float(parts[37]) if len(parts) > 37 and parts[37] else 0.0
+            return {
+                "symbol": symbol,
+                "name": name,
+                "code": code,
+                "digits": digits,
+                "is_etf": digits == 3,
+                "last_price": round(last_price, digits),
+                "change_pct": chg_pct,
+                "open": round(open_px, digits),
+                "high": round(high_px, digits),
+                "low": round(low_px, digits),
+                "prev_close": round(prev_close, digits),
+                "volume": vol,
+                "turnover": turnover,
+            }
+    except Exception:
+        pass
+    digits = 3 if is_etf_code(symbol) else 2
+    return {
+        "symbol": symbol,
+        "name": symbol,
+        "code": symbol[2:] if len(symbol) > 2 else symbol,
+        "digits": digits,
+        "is_etf": digits == 3,
+        "last_price": 0.0,
+        "change_pct": 0.0,
+    }
+
+
+def fetch_chan_kline(symbol: str, period: str = "daily") -> pd.DataFrame:
+    """按周期获取K线数据：日K(2024至今)、30m(近半年)、intraday(分时5分钟)。"""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    rows: list[dict[str, Any]] = []
+    if period == "daily":
+        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,2024-01-01,,640,qfq"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            body = data.get("data", {}).get(symbol, {})
+            raw_bars = body.get("qfqday") or body.get("day") or []
+            for b in raw_bars:
+                if str(b[0]) >= "2024-01-01":
+                    rows.append({
+                        "date": str(b[0]),
+                        "open": float(b[1]),
+                        "close": float(b[2]),
+                        "high": float(b[3]),
+                        "low": float(b[4]),
+                        "vol": float(b[5]),
+                        "amount": float(b[8]) if len(b) > 8 else 0.0,
+                    })
+        except Exception:
+            pass
+    elif period == "30m":
+        url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m30,,640"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw_bars = data.get("data", {}).get(symbol, {}).get("m30", [])
+            for b in raw_bars:
+                raw_dt = str(b[0])
+                dt_str = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]} {raw_dt[8:10]}:{raw_dt[10:12]}" if len(raw_dt) >= 12 else raw_dt
+                rows.append({
+                    "date": dt_str,
+                    "open": float(b[1]),
+                    "close": float(b[2]),
+                    "high": float(b[3]),
+                    "low": float(b[4]),
+                    "vol": float(b[5]),
+                    "amount": 0.0,
+                })
+        except Exception:
+            pass
+    elif period == "intraday":
+        url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m5,,240"
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            raw_bars = data.get("data", {}).get(symbol, {}).get("m5", [])
+            for b in raw_bars:
+                raw_dt = str(b[0])
+                dt_str = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]} {raw_dt[8:10]}:{raw_dt[10:12]}" if len(raw_dt) >= 12 else raw_dt
+                rows.append({
+                    "date": dt_str,
+                    "open": float(b[1]),
+                    "close": float(b[2]),
+                    "high": float(b[3]),
+                    "low": float(b[4]),
+                    "vol": float(b[5]),
+                    "amount": 0.0,
+                })
+        except Exception:
+            pass
+
+    return pd.DataFrame(rows)
+
+
+def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str, Any]:
+    """生成缠论分析全景数据：K线、MA、MACD、笔、中枢、1/2/3类买卖点标记、自动目标位与止损位。"""
+    symbol, market, code = parse_chan_symbol(query)
+    quote = fetch_tx_quote_summary(symbol)
+    df = fetch_chan_kline(symbol, period)
+
+    if df.empty or len(df) < 5:
+        return {
+            "error": f"未能获取到 {symbol} 的{period}行情数据",
+            "symbol": symbol,
+            "code": code,
+            "name": quote.get("name") or symbol,
+        }
+
+    df = df.copy().sort_values("date").reset_index(drop=True)
+
+    # 计算均线
+    df["ma5"] = df["close"].rolling(5).mean().round(2)
+    df["ma10"] = df["close"].rolling(10).mean().round(2)
+    df["ma20"] = df["close"].rolling(20).mean().round(2)
+    df["vol_ma5"] = df["vol"].rolling(5).mean().round(1)
+    df["vol_ma10"] = df["vol"].rolling(10).mean().round(1)
+
+    # 计算 MACD
+    dif, dea, macd_bar = _compute_macd(df)
+    df["dif"] = dif.round(3)
+    df["dea"] = dea.round(3)
+    df["macd_bar"] = macd_bar.round(3)
+
+    freq = Freq.D if period == "daily" else (Freq.F30 if period == "30m" else Freq.F5)
+
+    bars = []
+    for r in df.itertuples():
+        dt = pd.to_datetime(r.date)
+        if dt.tzinfo is not None:
+            dt = dt.tz_localize(None)
+        bars.append(RawBar(
+            symbol=symbol,
+            dt=dt,
+            freq=freq,
+            open=float(r.open),
+            close=float(r.close),
+            high=float(r.high),
+            low=float(r.low),
+            vol=float(r.vol),
+            amount=float(getattr(r, "amount", 0.0) or 0.0)
+        ))
+
+    cz = CZSC(bars)
+    bis = cz.bi_list
+
+    fmt = "%Y-%m-%d" if period == "daily" else "%Y-%m-%d %H:%M"
+    digits = 3 if is_etf_code(code or symbol, quote.get("name") or "") else 2
+
+    # 1. 提取笔折线
+    bi_lines = []
+    for bi in bis:
+        bi_lines.append({
+            "start_date": bi.fx_a.dt.strftime(fmt),
+            "end_date": bi.fx_b.dt.strftime(fmt),
+            "start_val": round(float(bi.fx_a.fx), digits),
+            "end_val": round(float(bi.fx_b.fx), digits),
+            "direction": "up" if bi.direction == Direction.Up else "down",
+            "high": round(float(bi.high), digits),
+            "low": round(float(bi.low), digits),
+        })
+
+    # 2. 提取中枢
+    zs_boxes = []
+    if len(bis) >= 5:
+        for j in range(4, len(bis)):
+            try:
+                zs = ZS(bis[j - 4: j + 1])
+                if zs.is_valid():
+                    s_dt = zs.sdt if hasattr(zs, "sdt") else bis[j - 4].fx_a.dt
+                    e_dt = zs.edt if hasattr(zs, "edt") else bis[j].fx_b.dt
+                    zs_boxes.append({
+                        "start_date": s_dt.strftime(fmt),
+                        "end_date": e_dt.strftime(fmt),
+                        "zg": round(float(zs.zg), digits),
+                        "zd": round(float(zs.zd), digits),
+                        "zz": round(float(zs.zz), digits) if hasattr(zs, "zz") else round((float(zs.zg) + float(zs.zd)) / 2, digits),
+                        "gg": round(float(zs.gg), digits) if hasattr(zs, "gg") else round(float(zs.zg), digits),
+                        "dd": round(float(zs.dd), digits) if hasattr(zs, "dd") else round(float(zs.zd), digits),
+                    })
+            except Exception:
+                pass
+
+    # 3. 类买卖点识别
+    def calc_bar_area(dt_a, dt_b, direction):
+        sub = df[(pd.to_datetime(df["date"]) >= dt_a) & (pd.to_datetime(df["date"]) <= dt_b)]
+        if sub.empty:
+            return 0.001
+        if direction == Direction.Down:
+            neg = sub.loc[sub["macd_bar"] < 0, "macd_bar"]
+            return float(neg.abs().sum()) if len(neg) else 0.001
+        else:
+            pos = sub.loc[sub["macd_bar"] > 0, "macd_bar"]
+            return float(pos.sum()) if len(pos) else 0.001
+
+    markers = []
+    for i in range(2, len(bis)):
+        curr_bi = bis[i]
+        prev_bi = bis[i - 1]
+        prev2_bi = bis[i - 2]
+
+        if curr_bi.direction == Direction.Down:
+            curr_low = float(curr_bi.low)
+            dt_b = curr_bi.fx_b.dt.strftime(fmt)
+
+            # 3买：低点在中枢之上
+            recent_zs = [z for z in zs_boxes if z["end_date"] <= curr_bi.fx_a.dt.strftime(fmt)]
+            if recent_zs and curr_low > recent_zs[-1]["zg"]:
+                target_zs = recent_zs[-1]
+                markers.append({
+                    "date": dt_b,
+                    "price": round(curr_low, digits),
+                    "type": "buy3",
+                    "label": "3买",
+                    "color": "#34d399",
+                    "position": "bottom",
+                    "desc": f"3买突破回踩: 低点{curr_low:.{digits}f}守住中枢上沿{target_zs['zg']:.{digits}f}",
+                })
+                continue
+
+            # 2买/类2买：前一笔向上反弹，前前笔为低点，回踩不破前低
+            if prev2_bi.direction == Direction.Down and prev_bi.direction == Direction.Up:
+                if curr_low > float(prev2_bi.low) and curr_low <= float(prev_bi.high) * 0.98:
+                    markers.append({
+                        "date": dt_b,
+                        "price": round(curr_low, digits),
+                        "type": "buy2",
+                        "label": "2买",
+                        "color": "#059669",
+                        "position": "bottom",
+                        "desc": f"类2买确认: 回踩低点{curr_low:.{digits}f}未破前低{float(prev2_bi.low):.{digits}f}",
+                    })
+                    continue
+
+            # 1买：底背驰
+            early_down = [b for b in bis[:i] if b.direction == Direction.Down]
+            if early_down:
+                last_early = early_down[-1]
+                area_curr = calc_bar_area(curr_bi.fx_a.dt, curr_bi.fx_b.dt, Direction.Down)
+                area_prev = calc_bar_area(last_early.fx_a.dt, last_early.fx_b.dt, Direction.Down)
+                if curr_low <= float(last_early.low) * 1.01 and area_curr < area_prev * 0.85:
+                    markers.append({
+                        "date": dt_b,
+                        "price": round(curr_low, digits),
+                        "type": "buy1",
+                        "label": "1买",
+                        "color": "#10b981",
+                        "position": "bottom",
+                        "desc": f"1买底背驰: 绿柱动能萎缩至 {round(area_curr / max(area_prev, 0.001) * 100, 1)}%",
+                    })
+                    continue
+
+        elif curr_bi.direction == Direction.Up:
+            curr_high = float(curr_bi.high)
+            dt_b = curr_bi.fx_b.dt.strftime(fmt)
+
+            # 3卖：高点在中枢下沿之下
+            recent_zs = [z for z in zs_boxes if z["end_date"] <= curr_bi.fx_a.dt.strftime(fmt)]
+            if recent_zs and curr_high < recent_zs[-1]["zd"]:
+                target_zs = recent_zs[-1]
+                markers.append({
+                    "date": dt_b,
+                    "price": round(curr_high, digits),
+                    "type": "sell3",
+                    "label": "3卖",
+                    "color": "#f87171",
+                    "position": "top",
+                    "desc": f"3卖破位反抽: 反抽高点{curr_high:.{digits}f}无法触及中枢下沿{target_zs['zd']:.{digits}f}",
+                })
+                continue
+
+            # 2卖：反抽不过前高
+            if prev2_bi.direction == Direction.Up and prev_bi.direction == Direction.Down:
+                if curr_high < float(prev2_bi.high):
+                    markers.append({
+                        "date": dt_b,
+                        "price": round(curr_high, digits),
+                        "type": "sell2",
+                        "label": "2卖",
+                        "color": "#dc2626",
+                        "position": "top",
+                        "desc": f"2卖次高点: 反抽{curr_high:.{digits}f}不创新高{float(prev2_bi.high):.{digits}f}",
+                    })
+                    continue
+
+            # 1卖：顶背驰
+            early_up = [b for b in bis[:i] if b.direction == Direction.Up]
+            if early_up:
+                last_early = early_up[-1]
+                area_curr = calc_bar_area(curr_bi.fx_a.dt, curr_bi.fx_b.dt, Direction.Up)
+                area_prev = calc_bar_area(last_early.fx_a.dt, last_early.fx_b.dt, Direction.Up)
+                if curr_high >= float(last_early.high) * 0.99 and area_curr < area_prev * 0.85:
+                    markers.append({
+                        "date": dt_b,
+                        "price": round(curr_high, digits),
+                        "type": "sell1",
+                        "label": "1卖",
+                        "color": "#ef4444",
+                        "position": "top",
+                        "desc": f"1卖顶背驰: 红柱动能背驰至 {round(area_curr / max(area_prev, 0.001) * 100, 1)}%",
+                    })
+                    continue
+
+    # 4. 根据当前走势动态推导目标位与止损防守位 (紧贴当前波段，科学实战)
+    last_price = float(df["close"].iloc[-1])
+    recent_low = float(df["low"].iloc[-10:].min())
+    recent_high = float(df["high"].iloc[-10:].max())
+    last_bi = bis[-1] if bis else None
+    last_bi_low = float(last_bi.low) if last_bi else recent_low
+    last_bi_high = float(last_bi.high) if last_bi else recent_high
+    is_up_bi = (last_bi.direction == Direction.Up) if last_bi else (last_price >= float(df["open"].iloc[-1]))
+
+    # 科学推导止损防守位：以当前笔低点或近10日低点下方 1.5% 为界
+    if is_up_bi:
+        # 向上笔延伸中：防守位为本笔起点（低点）下方 1.2%
+        base_low = min(last_bi_low, recent_low)
+        stop_loss = round(base_low * 0.985, digits)
+    else:
+        # 向下笔探底中：防守位为当前探底低点下方 1.8%
+        stop_loss = round(min(float(df["low"].iloc[-1]), recent_low) * 0.982, digits)
+
+    # 避免止损过于悬殊或过窄（控制在现价下方 2%~8% 的合理区间）
+    if stop_loss >= last_price * 0.99:
+        stop_loss = round(last_price * 0.965, digits)
+    elif stop_loss < last_price * 0.88:
+        stop_loss = round(last_price * 0.92, digits)
+
+    # 科学动态推导阶段目标位 1 与目标位 2 (严格根据当前走势与中枢关系确定)
+    cur_zs = zs_boxes[-1] if zs_boxes else None
+    ma20_val = float(df["ma20"].iloc[-1]) if ("ma20" in df and math.isfinite(df["ma20"].iloc[-1])) else last_price * 1.05
+
+    if cur_zs and cur_zs["zd"] <= last_price <= cur_zs["zg"]:
+        # A. 当前处于中枢内部震荡
+        # 目标1：中枢上沿 ZG (若距离太近则向上突破延伸 5%)
+        if cur_zs["zg"] >= last_price * 1.03:
+            t1 = round(cur_zs["zg"], digits)
+        else:
+            t1 = round(cur_zs["zg"] * 1.06, digits)
+        # 目标2：中枢向上突破 1.382 扩展位
+        zs_height = cur_zs["zg"] - cur_zs["zd"]
+        t2 = round(cur_zs["zg"] + max(zs_height * 0.618, last_price * 0.08), digits)
+
+    elif cur_zs and last_price < cur_zs["zd"]:
+        # B. 当前跌破中枢下沿 (如腰斩或深度调整破位后)
+        # 注意：绝不能直接把目标位定在遥不可及的 ZG！必须以当前波段反抽阻力为第一目标
+        dist_to_zd = (cur_zs["zd"] - last_price) / last_price
+        if dist_to_zd <= 0.18:
+            # 距离中枢下沿在 18% 以内：目标1为回抽中枢下沿 ZD (3卖测试位)
+            t1 = round(cur_zs["zd"], digits)
+            t2 = round(cur_zs["zd"] + (cur_zs["zg"] - cur_zs["zd"]) * 0.5, digits)
+        else:
+            # 跌幅过深（中枢远在天边）：第一目标位是当前反弹第一压力位（如 20日均线或当前波段高点，约 +6%~+10%）
+            t1_base = max(last_price * 1.065, min(last_bi_high, last_price * 1.15))
+            if ma20_val > last_price * 1.02 and ma20_val < last_price * 1.20:
+                t1_base = max(t1_base, ma20_val)
+            t1 = round(t1_base, digits)
+            # 第二目标位：向上反弹延伸位或中枢下沿 ZD (若不超过 35%)
+            t2 = round(min(t1 * 1.10, cur_zs["zd"] if cur_zs["zd"] <= last_price * 1.35 else t1 * 1.12), digits)
+
+    elif cur_zs and last_price > cur_zs["zg"]:
+        # C. 向上突破中枢主升浪
+        zs_height = cur_zs["zg"] - cur_zs["zd"]
+        t1 = round(max(last_price * 1.06, cur_zs["zg"] + zs_height * 0.5), digits)
+        t2 = round(t1 + max(zs_height * 0.618, last_price * 0.08), digits)
+
+    else:
+        # D. 无中枢情况下的通用推导
+        t1 = round(max(last_price * 1.065, last_bi_high if last_bi_high > last_price else last_price * 1.08), digits)
+        t2 = round(t1 * 1.09, digits)
+
+    # 校验保底：t2 > t1 > last_price
+    if t1 <= last_price:
+        t1 = round(last_price * 1.06, digits)
+    if t2 <= t1:
+        t2 = round(t1 * 1.08, digits)
+
+    risk = max(last_price - stop_loss, last_price * 0.02)
+    risk_reward = round((t1 - last_price) / max(risk, 0.01), 2)
+
+    # 缠论形态诊断
+    latest_marker = markers[-1] if markers else None
+    current_bi_dir = "向上笔延伸中" if is_up_bi else "向下笔寻找底分型"
+    zs_state = "在中枢内部震荡"
+    if zs_boxes:
+        cur_zs = zs_boxes[-1]
+        if last_price > cur_zs["zg"]:
+            zs_state = f"向上突破中枢 [{cur_zs['zd']:.{digits}f}, {cur_zs['zg']:.{digits}f}]"
+        elif last_price < cur_zs["zd"]:
+            zs_state = f"跌破中枢下沿 [{cur_zs['zd']:.{digits}f}, {cur_zs['zg']:.{digits}f}]"
+        else:
+            zs_state = f"处于中枢内震荡 [{cur_zs['zd']:.{digits}f}, {cur_zs['zg']:.{digits}f}]"
+
+    summary_text = f"当前{current_bi_dir}，{zs_state}。"
+    if latest_marker:
+        summary_text += f" 最近信号为【{latest_marker['label']}】({latest_marker['date']})：{latest_marker['desc']}。"
+
+    kline_list = []
+    close_series = list(df["close"])
+    open_series = list(df["open"])
+    for i, r in enumerate(df.itertuples()):
+        prev_c = float(close_series[i - 1]) if i > 0 else float(open_series[i])
+        c = float(r.close)
+        o = float(r.open)
+        day_chg = round((c - prev_c) / prev_c * 100, 2) if prev_c > 0 else 0.0
+        body_chg = round((c - o) / o * 100, 2) if o > 0 else 0.0
+        kline_list.append({
+            "date": str(r.date),
+            "open": round(o, digits),
+            "close": round(c, digits),
+            "low": round(float(r.low), digits),
+            "high": round(float(r.high), digits),
+            "prev_close": round(prev_c, digits),
+            "change_pct": day_chg,
+            "body_pct": body_chg,
+            "vol": float(r.vol),
+            "ma5": round(float(r.ma5), digits) if math.isfinite(r.ma5) else None,
+            "ma10": round(float(r.ma10), digits) if math.isfinite(r.ma10) else None,
+            "ma20": round(float(r.ma20), digits) if math.isfinite(r.ma20) else None,
+            "vol_ma5": float(r.vol_ma5) if math.isfinite(r.vol_ma5) else None,
+            "vol_ma10": float(r.vol_ma10) if math.isfinite(r.vol_ma10) else None,
+            "dif": float(r.dif) if math.isfinite(r.dif) else 0.0,
+            "dea": float(r.dea) if math.isfinite(r.dea) else 0.0,
+            "macd_bar": float(r.macd_bar) if math.isfinite(r.macd_bar) else 0.0,
+        })
+
+    return {
+        "status": "ok",
+        "symbol": symbol,
+        "code": code,
+        "name": quote.get("name") or symbol,
+        "period": period,
+        "digits": digits,
+        "is_etf": digits == 3,
+        "last_price": round(float(quote.get("last_price") or last_price), digits),
+        "change_pct": quote.get("change_pct", 0.0),
+        "stop_loss": stop_loss,
+        "target1": t1,
+        "target2": t2,
+        "risk_reward": risk_reward,
+        "summary": summary_text,
+        "latest_marker": latest_marker,
+        "kline": kline_list,
+        "bi_lines": bi_lines,
+        "zs_boxes": zs_boxes[-10:],
+        "markers": markers,
+    }
+

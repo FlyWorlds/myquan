@@ -103,6 +103,7 @@ except ImportError:  # pragma: no cover - package import path
         sanitize_day_change_for_session,
     )
 from strategy.akq_math import mark_unrealized, price_chg_pct, session_day_pnl, simple_return
+from strategy.board_rules import is_etf_code, price_digits_of
 from strategy.minute import pull_akshare_1m
 from strategy import get_strategy_bindings
 from strategy.open_break import (
@@ -1734,13 +1735,13 @@ def _apply_strategy16b_display_quote(row: dict[str, Any], quote: Mapping[str, An
             chg = calc_chg
     if chg is None:
         return False
-    digits = 2
+    digits = price_digits_of(str(row.get("代码") or row.get("code") or ""), str(row.get("名称") or row.get("name") or ""))
     tick = _strategy16b_num(row.get("_tick"))
     if tick is not None:
         try:
-            digits = _px_digits(float(tick))
+            digits = _px_digits(float(tick), str(row.get("代码") or row.get("名称") or ""))
         except Exception:  # noqa: BLE001
-            digits = 2
+            pass
     row["当日涨幅"] = round(float(chg), 2)
     row["_day_chg_source"] = "strategy16b_sina_batch"
     session = str(quote.get("session") or "")[:10]
@@ -1963,7 +1964,7 @@ def _strategy16_rows_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any
                 row["池来源"] = "因子27"
         else:
             pct = float(w.get("entry_pct") or w.get("pct") or thrs.get(code) or DEFAULT_PCT)
-            tick = float(w.get("tick") or TICK_SIZE)
+            tick = _watch_tick(w)
             row = {
                 "代码": code,
                 "名称": str(w.get("name") or code),
@@ -2021,7 +2022,7 @@ def _strategy16b_rows_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, An
                 row["池来源"] = "自选"
         else:
             pct = float(w.get("entry_pct") or w.get("pct") or DEFAULT_PCT)
-            tick = float(w.get("tick") or TICK_SIZE)
+            tick = _watch_tick(w)
             row = {
                 "代码": code,
                 "名称": str(w.get("name") or code),
@@ -2504,10 +2505,11 @@ def _sync_snapshot_hwm_locked(
         pos = positions.get(code)
         if not isinstance(pos, dict):
             pos = {}
+        fallback_digits = price_digits_of(str(r.get("代码") or code or ""), str(r.get("名称") or ""))
         try:
-            px_digits = int(r.get("价位小数") or 2)
+            px_digits = int(r.get("价位小数") or fallback_digits)
         except (TypeError, ValueError):
-            px_digits = 2
+            px_digits = fallback_digits
         day_h = r.get("最高")
         if day_h is not None:
             try:
@@ -3346,6 +3348,15 @@ def _watch_stop_pct(item: dict[str, Any]) -> float:
 
 
 def _watch_tick(item: dict[str, Any]) -> float:
+    if "tick" in item and item["tick"] is not None:
+        try:
+            return float(item["tick"])
+        except (ValueError, TypeError):
+            pass
+    code = str(item.get("code") or item.get("代码") or item.get("symbol") or item.get("sina") or "")
+    name = str(item.get("name") or item.get("名称") or "")
+    if is_etf_code(code, name):
+        return 0.001
     return float(item.get("tick", TICK_SIZE))
 
 
@@ -3353,8 +3364,10 @@ def _watch_limit_down_pct(item: dict[str, Any]) -> float:
     return float(item.get("limit_down_pct", 0.10))
 
 
-def _px_digits(tick: float) -> int:
+def _px_digits(tick: float, code_or_name: str = "") -> int:
     """按最小变动价位决定价格小数位（ETF 0.001 → 3 位）。"""
+    if code_or_name and is_etf_code(code_or_name):
+        return 3
     if tick <= 0:
         return 2
     if tick >= 1:
@@ -6500,7 +6513,7 @@ def _apply_portfolio_slots(
             r["持仓状态"] = "已经买入"
             r["预警"] = ALERT_FILLED
             r["因子侧"] = "持有"
-            px_digits = int(r.get("价位小数") or 2)
+            px_digits = int(r.get("价位小数") or price_digits_of(str(r.get("代码") or code or ""), str(r.get("名称") or "")))
             last = r.get("现价")
             fill_qty = int(pos.get("qty") or qty)
             if last is not None and pos.get("cost") is not None:

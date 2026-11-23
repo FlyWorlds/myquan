@@ -11,10 +11,24 @@ export function useMarketRadar() {
     loading.value = true
     try {
       const response = await fetch(`/api/market-radar${force ? '?refresh=1' : ''}`, { cache: 'no-store', signal: AbortSignal.timeout(12000) })
-      if (!response.ok) throw new Error(`数据服务暂不可用（${response.status}）`)
-      data.value = await response.json()
-      error.value = ''
-    } catch (e) { data.value = null; error.value = e instanceof Error ? e.message : '数据读取失败' }
+      if (!response.ok) throw new Error(`数据服务响应异常（${response.status}）`)
+      const contentType = response.headers.get('content-type') || ''
+      if (!contentType.includes('application/json')) {
+        // 服务正在初始化或重启，静默重试，避免将 HTML 语法错误抛给用户
+        return
+      }
+      const json = await response.json()
+      if (json && !json.error) {
+        data.value = json
+        error.value = ''
+      } else if (json?.error) {
+        error.value = json.error
+      }
+    } catch (e) {
+      if (!data.value) {
+        error.value = e instanceof Error ? e.message : '数据读取中…'
+      }
+    }
     finally {
       loading.value = false
       if (!stopped) {

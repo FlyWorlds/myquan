@@ -11,6 +11,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+import urllib.request
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -134,6 +135,229 @@ def normalize_pool(rows):
     return output
 
 
+def process_down_pool(raw_down_pool):
+    """深入分析跌停池：细分封死跌停、触及跌停开板(撬板)、跌停开盘(一字)，并统计封单与行业。"""
+    if not raw_down_pool:
+        return [], {
+            "total_down": 0,
+            "sealed_count": 0,
+            "touched_count": 0,
+            "open_down_count": 0,
+            "total_seal_fund_yi": 0.0,
+            "industry_distribution": [],
+            "stocks": [],
+        }
+
+    codes = []
+    for r in raw_down_pool:
+        c = str(r.get("code") or r.get("secu_code") or "")
+        if c.startswith(("sh", "sz", "bj")):
+            sym = c
+        else:
+            c_num = c.zfill(6)
+            sym = ("sh" if c_num.startswith("6") else "sz") + c_num
+        codes.append(sym)
+
+    spot_map = {}
+    for i in range(0, len(codes), 80):
+        chunk = codes[i : i + 80]
+        try:
+            url = "https://hq.sinajs.cn/list=" + ",".join(chunk)
+            req = urllib.request.Request(
+                url,
+                headers={"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"},
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                text = resp.read().decode("gbk", "ignore")
+                for line in text.strip().split("\n"):
+                    if '="' not in line:
+                        continue
+                    sym = line.split('="')[0].split("_")[-1]
+                    payload = line.split('="')[1].rstrip('";')
+                    parts = payload.split(",")
+                    if len(parts) >= 32:
+                        spot_map[sym] = parts
+        except Exception:
+            pass
+
+    down_stocks = []
+    ind_counter = {}
+    total_fund = 0.0
+    sealed_cnt = 0
+    touched_cnt = 0
+    open_down_cnt = 0
+
+    for r in raw_down_pool:
+        c = str(r.get("code") or r.get("secu_code") or "")
+        if c.startswith(("sh", "sz", "bj")):
+            sym = c
+            c_num = c[2:]
+        else:
+            c_num = c.zfill(6)
+            sym = ("sh" if c_num.startswith("6") else "sz") + c_num
+
+        name = r.get("name") or r.get("secu_name") or c_num
+        pct = number(r.get("pct") or (r.get("change") * 100 if r.get("change") else None))
+        price = number(r.get("price") or r.get("last_px"))
+        industry = r.get("industry") or ""
+        if not industry and isinstance(r.get("plate"), list) and r["plate"]:
+            industry = r["plate"][0].get("secu_name", "")
+
+        # 智能提炼所属行业、题材概念与跌停原因
+        plates = r.get("plate") or []
+        themes = []
+        worst_plates = []
+        has_lianban = False
+        is_st = "ST" in str(name) or r.get("is_st") == 1
+
+        COMMON_NOISE = {'低价股', '破净股', '昨日高换手', '微盘股', '融资融券', '深股通', '沪股通', '富时罗素', 'MSCI中国', '转债标的'}
+        INDUSTRIES = {'工程建设', '文化传媒', '基础化工', '家用电器', '电力设备', '医药生物', '电子', '汽车', '机械设备', '计算机', '房地产', '建筑材料', '交通运输', '食品饮料', '农林牧渔', '有色金属', '钢铁', '煤炭', '石油石化', '纺织服饰', '商贸零售', '社会服务', '银行', '非银金融', '国防军工', '通信', '环保', '公用事业', '美容护理', '中药', '化工', '光伏', '家电', '游戏', '旅游酒店'}
+
+        for p in plates:
+            p_name = p.get('secu_name', '')
+            p_chg = p.get('change') or 0.0
+            if not p_name or p_name in COMMON_NOISE:
+                continue
+            if p_name in ('昨日连板', '昨日涨停'):
+                has_lianban = True
+                themes.insert(0, p_name)
+                continue
+            if p_name in INDUSTRIES and not industry:
+                industry = p_name
+            else:
+                themes.append(p_name)
+            if p_chg <= -0.02:
+                worst_plates.append((p_name, round(p_chg * 100, 2)))
+
+        if not industry and themes:
+            industry = themes[0]
+
+        worst_plates.sort(key=lambda x: x[1])
+
+        # 智能生成跌停归因 reason
+        raw_reason = str(r.get("reason") or r.get("up_reason") or "").strip()
+        if raw_reason:
+            reason = raw_reason
+        elif is_st:
+            reason = 'ST板块退市风险警示与财务利空，资金踩踏出逃'
+        elif has_lianban:
+            reason = '前期高标连板情绪见顶瓦解，次日遭遇核按钮极端杀跌'
+        elif worst_plates:
+            top_worst = '、'.join(f'{x[0]}({x[1]}%)' for x in worst_plates[:2])
+            reason = f'所属【{top_worst}】板块大幅杀跌领跌，引发情绪踩踏'
+        elif themes:
+            reason = f'跟随【{themes[0]}】板块深度调整，短线接力资金获利出逃'
+        else:
+            reason = '短线情绪分化退潮，缺乏流动性承接杀跌'
+
+        parts = spot_map.get(sym)
+        open_px, high_px, low_px, last_px, prev_close = 0.0, 0.0, 0.0, 0.0, 0.0
+        sell1_px, sell1_vol = 0.0, 0.0
+        if parts:
+            try:
+                name = parts[0] or name
+                open_px = float(parts[1]) if parts[1] else 0.0
+                prev_close = float(parts[2]) if parts[2] else 0.0
+                last_px = float(parts[3]) if parts[3] else 0.0
+                high_px = float(parts[4]) if parts[4] else 0.0
+                low_px = float(parts[5]) if parts[5] else 0.0
+                sell1_px = float(parts[7]) if parts[7] else 0.0
+                sell1_vol = float(parts[20]) if parts[20] else 0.0
+                if last_px > 0:
+                    price = last_px
+                if prev_close > 0:
+                    pct = round((last_px - prev_close) / prev_close * 100, 2)
+            except Exception:
+                pass
+
+        if prev_close <= 0 and price:
+            prev_close = price / (1.0 + (pct or -10.0) / 100.0)
+
+        is_gem = c_num.startswith(("300", "301", "688", "689"))
+        is_st = "ST" in str(name)
+        limit_ratio = 0.05 if is_st else (0.20 if is_gem else 0.10)
+        limit_down = round(prev_close * (1.0 - limit_ratio), 2) if prev_close > 0 else (price or 0.0)
+
+        # 跌停细分状态判定
+        is_open_down = bool(open_px > 0 and abs(open_px - limit_down) <= 0.015 and open_px < prev_close)
+        is_sealed = bool(price and abs(price - limit_down) <= 0.015)
+        is_touched = bool(low_px > 0 and abs(low_px - limit_down) <= 0.015 and (price or 0) > low_px + 0.01)
+
+        seal_fund_yi = r.get("seal_fund_yi")
+        if seal_fund_yi is None:
+            seal_fund_yi = round(sell1_px * sell1_vol / 1e8, 3) if sell1_vol > 0 else 0.0
+        total_fund += (seal_fund_yi or 0.0)
+
+        if is_open_down and is_sealed and high_px == limit_down:
+            status_label = "一字跌停"
+            status_type = "sealed"
+            sealed_cnt += 1
+            open_down_cnt += 1
+        elif is_open_down and not is_sealed:
+            status_label = "跌停开盘撬板"
+            status_type = "touched"
+            touched_cnt += 1
+            open_down_cnt += 1
+        elif is_touched:
+            status_label = "触及跌停开板"
+            status_type = "touched"
+            touched_cnt += 1
+        elif is_open_down:
+            status_label = "跌停开盘"
+            status_type = "open_down"
+            open_down_cnt += 1
+        elif is_sealed:
+            status_label = "封死跌停"
+            status_type = "sealed"
+            sealed_cnt += 1
+        else:
+            status_label = "大幅杀跌"
+            status_type = "other"
+
+        rebound_pct = round(((price or 0) - limit_down) / limit_down * 100, 2) if (is_touched or (is_open_down and not is_sealed)) and limit_down > 0 else None
+
+        if industry:
+            ind_counter[industry] = ind_counter.get(industry, 0) + 1
+
+        down_stocks.append({
+            "code": c_num,
+            "name": name,
+            "symbol": sym,
+            "price": price,
+            "pct": pct,
+            "open": open_px,
+            "high": high_px,
+            "low": low_px,
+            "limit_down": limit_down,
+            "status_label": status_label,
+            "status_type": status_type,
+            "is_sealed": is_sealed,
+            "is_touched": is_touched,
+            "is_open_down": is_open_down,
+            "seal_fund_yi": seal_fund_yi,
+            "rebound_pct": rebound_pct,
+            "industry": industry,
+            "themes": themes[:5],
+            "reason": reason,
+            "reason_detail": reason,
+            "quote_at": r.get("quote_at") or r.get("time") or "",
+        })
+
+    down_stocks.sort(key=lambda x: (-(x.get("seal_fund_yi") or 0.0), x.get("pct") or 0.0))
+    ind_distribution = [{"name": k, "count": v} for k, v in sorted(ind_counter.items(), key=lambda x: -x[1])[:6]]
+
+    down_analysis = {
+        "total_down": len(down_stocks),
+        "sealed_count": sealed_cnt,
+        "touched_count": touched_cnt,
+        "open_down_count": open_down_cnt,
+        "total_seal_fund_yi": round(total_fund, 3),
+        "industry_distribution": ind_distribution,
+        "stocks": down_stocks,
+    }
+    return down_stocks, down_analysis
+
+
 def derive(pools, reasons, trade_date: str | None = None):
     reason_map = {str(r.get('code')): r for r in reasons}
     industries, topics = {}, {}
@@ -199,7 +423,8 @@ def derive(pools, reasons, trade_date: str | None = None):
     stocks.sort(key=lambda x: (-(number(x.get('limit_days')) or 0), -(x.get('score') or 0), x.get('first_seal') or '99'))
     sealed = len(stocks)
     broken = len(pools.get('broken') or [])
-    down_count = len(pools.get('down') or [])
+    down_stocks, down_analysis = process_down_pool(pools.get('down') or [])
+    down_count = max(len(pools.get('down') or []), down_analysis.get('total_down', 0))
     total_break = sealed + broken
     break_rate = round(broken / total_break * 100, 1) if total_break else 0.0
     ratio = round(sealed / max(1, down_count), 2)
@@ -448,6 +673,7 @@ def derive(pools, reasons, trade_date: str | None = None):
         },
         "theme_resonance": theme_resonance,
         "strong_dragons": strong_dragons,
+        "down_analysis": down_analysis,
     }
 
     # 维护并获取历史时序
@@ -465,6 +691,8 @@ def derive(pools, reasons, trade_date: str | None = None):
     return dict(
         stocks=stocks,
         broken=pools.get('broken') or [],
+        down_stocks=down_stocks,
+        down_analysis=down_analysis,
         themes=aggregate(topics),
         industries=aggregate(industries),
         sentiment=sentiment,
@@ -485,12 +713,9 @@ CLS_POOL_TYPES = {'sealed': 'up_pool', 'broken': 'up_open_pool', 'down': 'down_p
 
 
 def collect_cls(day: str | None = None):
-    """财联社当日实时行情池。"""
+    """财联社实时行情池（含盘中及盘后定格快照）。"""
     ctx = sentiment_session_context(now())
     target_day = day or ctx["target_date"]
-    today_str = now().date().isoformat()
-    if target_day != today_str:
-        raise ValueError('历史交易日转由东财接口采集')
 
     def read(item):
         key, kind = item
@@ -516,8 +741,20 @@ def collect_cls(day: str | None = None):
             price = number(row.get('last_px'))
             if price is None or price <= 0 or pct is None:
                 raise ValueError('财联社价格缺失')
+            plate = row.get('plate') or []
+            ind_name = ''
+            if plate and isinstance(plate, list):
+                for pl in plate:
+                    p_name = str(pl.get('secu_name') or '')
+                    if p_name and not p_name.startswith(('昨日', '低价', '破净', '微盘', '融资')):
+                        ind_name = p_name
+                        break
+                if not ind_name and plate:
+                    ind_name = str(plate[0].get('secu_name') or '')
+
             output.append(dict(code=code[2:], name=row.get('secu_name') or code[2:],
                 price=price, pct=round(pct*100, 3), limit_days=number(row.get('limit_up_days')),
+                industry=ind_name, plate=plate,
                 quote_at=row['time']))
             title, separator, detail = str(row.get('up_reason') or '').partition('|')
             reason = title.strip()
@@ -552,8 +789,8 @@ def collect_cls(day: str | None = None):
 def collect(day: str | None = None):
     target = day or sentiment_session_context(now())["target_date"]
     try:
-        if target == now().date().isoformat():
-            return collect_cls(target)
+        # 优先从财联社获取高质量实时/收盘数据（包含细分题材与详细归因）
+        return collect_cls(target)
     except Exception:
         pass
     return collect_eastmoney(target)

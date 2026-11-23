@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { TradeLedgerEntry, TradeLedgerResponse } from '~/types/trades'
-import { fmtNum } from '~/utils/format'
+import { fmtNum, fmtPrice } from '~/utils/format'
 import { baiduStockUrl } from '~/utils/stockLink'
 
 import exitLabels from '../../../exit_reason_labels.json'
@@ -213,7 +213,7 @@ function monthLabel(m: string) {
                 >价格单</a>
               </div>
             </td>
-            <td class="sensitive px-3 py-2 tabular-nums">{{ fmtNum(e.price, 2) }}</td>
+            <td class="sensitive px-3 py-2 tabular-nums">{{ fmtPrice(e.price, e.code, e.name) }}</td>
             <td class="sensitive px-3 py-2 tabular-nums">
               {{ e.qty }}
               <span class="text-xs text-ui-text-3">→{{ e.after_qty }}</span>

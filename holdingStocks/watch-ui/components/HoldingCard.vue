@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { HoldingRow } from '~/types/snapshot'
-import { fmtBuyDistance, fmtNum, fmtSignedPct, fmtSignalClock, fmtSignedMoney } from '~/utils/format'
+import { fmtBuyDistance, fmtNum, fmtSignedPct, fmtSignalClock, fmtSignedMoney, priceDigits } from '~/utils/format'
 import { baiduStockUrl } from '~/utils/stockLink'
 import { resolveSignalVisual } from '~/composables/useSignalVisual'
 import { fmtPositionPct, positionPctOf } from '~/utils/position'
@@ -38,7 +38,7 @@ const cyclePnl = computed(() => holdingCyclePnl(props.row))
 
 const positionPct = computed(() => positionPctOf(props.row, props.accountTotal))
 
-const pdg = props.row['价位小数'] ?? 2
+const pdg = computed(() => props.row['价位小数'] ?? priceDigits(props.row.代码, props.row.名称))
 const visual = computed(() => resolveSignalVisual(props.row))
 
 const posStatus = computed(() => String(props.row.持仓状态 || '').trim() || '-')

@@ -81,7 +81,7 @@ const strategyTabs = computed(() => {
   return [...tabs.filter((tab) => tab.id === 'strategy1'), ...tabs.filter((tab) => tab.id !== 'strategy1' && tab.id !== 'strategy17')]
 })
 
-const validTabIds = computed(() => new Set(['holdings', ...strategyTabs.value.map((t) => t.id)]))
+const validTabIds = computed(() => new Set(['holdings', 'chan_analysis', ...strategyTabs.value.map((t) => t.id)]))
 
 watch(
   strategyTabs,
@@ -484,18 +484,30 @@ const closedCount = computed(() => closedHoldings.value.length)
       >
         持仓
       </button>
-      <button
-        v-for="tab in strategyTabs"
-        :key="tab.id"
-        type="button"
-        role="tab"
-        class="tab-pill"
-        :class="activeTab === tab.id ? 'tab-pill-active' : 'tab-pill-idle'"
-        :aria-selected="activeTab === tab.id"
-        @click="activeTab = tab.id"
-      >
-        {{ tab.label }}
-      </button>
+      <template v-for="tab in strategyTabs" :key="tab.id">
+        <button
+          type="button"
+          role="tab"
+          class="tab-pill"
+          :class="activeTab === tab.id ? 'tab-pill-active' : 'tab-pill-idle'"
+          :aria-selected="activeTab === tab.id"
+          @click="activeTab = tab.id"
+        >
+          {{ tab.label }}
+        </button>
+        <button
+          v-if="tab.id === 'strategy2'"
+          type="button"
+          role="tab"
+          class="tab-pill flex items-center gap-1.5"
+          :class="activeTab === 'chan_analysis' ? 'tab-pill-active' : 'tab-pill-idle'"
+          :aria-selected="activeTab === 'chan_analysis'"
+          @click="activeTab = 'chan_analysis'"
+        >
+          <span class="inline-block h-2 w-2 rounded-full bg-emerald-400"></span>
+          缠论分析
+        </button>
+      </template>
     </nav>
 
     <div v-if="loading" class="card flex items-center justify-center gap-3 p-8 text-sm text-ui-text-2">
@@ -661,6 +673,10 @@ const closedCount = computed(() => closedHoldings.value.length)
           :tab="strategy2Tab"
           :payload="(snapshot as any)?.strategy2"
         />
+      </section>
+
+      <section v-show="activeTab === 'chan_analysis'">
+        <ChanAnalysisWorkbench />
       </section>
 
       <section v-show="activeTab === 'strategy3'">

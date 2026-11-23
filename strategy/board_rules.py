@@ -28,3 +28,30 @@ def limit_down_pct_of(code: str) -> float:
 
 
 limit_up_pct_of = limit_down_pct_of
+
+
+def is_etf_code(code_or_symbol: str, name: str = "") -> bool:
+    """全局判定是否为 ETF / LOF 基金（A股报价变动单位 0.001，保留 3 位小数）。"""
+    s = str(code_or_symbol or "").strip()
+    n = str(name or "").strip()
+    if "etf" in s.lower() or "etf" in n.lower() or "lof" in s.lower() or "lof" in n.lower() or "基金" in n:
+        return True
+    import re
+    m = re.search(r"\d{6}", s)
+    if m:
+        c = m.group(0)
+        # 51xxxx (上海ETF), 56xxxx (上海ETF), 588xxx (科创板ETF), 50xxxx (上海LOF/基金)
+        # 159xxx (深圳ETF), 16xxxx (深圳LOF/基金)
+        if c.startswith(("51", "56", "58", "50", "15", "16")):
+            return True
+    return False
+
+
+def price_digits_of(code_or_symbol: str = "", name: str = "", tick: float | None = None) -> int:
+    """标的价格小数位数：ETF/LOF 统一 3 位，普通股票 2 位。"""
+    if is_etf_code(code_or_symbol, name):
+        return 3
+    if tick is not None and tick > 0 and tick < 0.01:
+        return 3
+    return 2
+

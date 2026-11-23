@@ -217,7 +217,7 @@ def fetch_daily(
     `force_refresh=True` 会重拉完整区间，用于前复权数据在除权除息后的全量校正。
     缓存标的不符或相邻 K 线日历缺口过大时，自动全量重拉。
     """
-    requested_start = pd.Timestamp(start).date()
+    requested_start = max(pd.Timestamp(start).date(), dt.date(2024, 1, 1))
     requested_end = min(pd.Timestamp(end).date(), _latest_completed_weekday())
     if requested_end < requested_start:
         raise ValueError(f"无已收盘交易日: {symbol} {start}~{end}")

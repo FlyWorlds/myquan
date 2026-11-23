@@ -2,6 +2,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
 import { baiduStockUrl, baiduIndexUrl } from '~/utils/stockLink'
+import { fmtPrice, priceDigits } from '~/utils/format'
 
 const props = defineProps<{
   tab?: any
@@ -517,189 +518,244 @@ onUnmounted(() => {
 
 <template>
   <div class="space-y-4">
-    <!-- 头部策略卡片与控制栏 -->
-    <div class="rounded-xl border border-ui-hairline bg-ui-surface p-4 sm:p-5 shadow-sm">
-      <div class="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-        <div>
-          <div class="flex items-center gap-2">
-            <span class="inline-flex items-center rounded-md bg-purple-500/10 px-2.5 py-1 text-xs font-semibold text-purple-400 border border-purple-500/20">
-              策略二 · 缠论形态
+    <!-- 缠论量化一体化紧凑操作控制台 (Unified Compact Command Console) -->
+    <div class="card p-3 sm:p-4 space-y-2.5">
+      <!-- 第一排：策略标识 + 标的池范围切换 + 核心执行按钮组 (高密度集中收拢) -->
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
+        <!-- 左侧：策略徽章与标的范围 -->
+        <div class="flex flex-wrap items-center gap-1.5 sm:gap-2">
+          <div class="flex items-center gap-1.5 mr-1">
+            <span class="rounded-md bg-accent/15 px-2 py-0.5 text-xs font-bold text-accent border border-accent/30 shadow-xs">
+              策略二 · 缠论
             </span>
-            <span class="text-xs text-ui-text-3">CZSC 1买底背驰 / 类2买主升拐点扫描</span>
+            <!-- 战法原理轻量悬停气泡，不再占用多行垂直空间 -->
+            <span
+              class="hidden md:inline-flex items-center gap-1 text-[11px] text-ui-text-3 cursor-help hover:text-ui-text transition"
+              title="核心逻辑：下跌笔出中枢创出新低，MACD绿柱面积明显缩小形成动能底背驰（1买）；随后走出放量反弹浪，回踩不破1买低点（低点抬高），底分型拐点确立类2买主升。"
+            >
+              <span>ⓘ 1买底背驰 / 类2买主升</span>
+            </span>
           </div>
-          <p class="mt-2 text-xs sm:text-sm text-ui-text-2 leading-relaxed">
-            核心形态：下跌笔出中枢创出新低，MACD绿柱面积明显缩小形成动能底背驰（1买）；随后走出放量反弹浪，回踩不破1买低点（低点抬高），底分型拐点确立类2买主升。
-          </p>
+
+          <div class="h-3.5 w-px bg-ui-hairline hidden sm:block mx-0.5"></div>
+
+          <!-- 标的池切换胶囊组 -->
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-all shadow-xs"
+            :class="scope === 'sectors'
+              ? 'border-accent bg-accent/15 text-accent shadow-sm'
+              : 'border-ui-hairline bg-ui-surface text-ui-text-2 hover:border-ui-hairline-strong hover:text-ui-text hover:bg-ui-fill-hover'"
+            @click="handleSelectScope('sectors')"
+          >
+            <span>📊 行业板块</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-all shadow-xs"
+            :class="scope === 'zz1000'
+              ? 'border-accent bg-accent/15 text-accent shadow-sm'
+              : 'border-ui-hairline bg-ui-surface text-ui-text-2 hover:border-ui-hairline-strong hover:text-ui-text hover:bg-ui-fill-hover'"
+            @click="handleSelectScope('zz1000')"
+          >
+            <span>🚀 中证1000</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-all shadow-xs"
+            :class="scope === 'zz500'
+              ? 'border-accent bg-accent/15 text-accent shadow-sm'
+              : 'border-ui-hairline bg-ui-surface text-ui-text-2 hover:border-ui-hairline-strong hover:text-ui-text hover:bg-ui-fill-hover'"
+            @click="handleSelectScope('zz500')"
+          >
+            <span>🔬 中证500</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-semibold transition-all shadow-xs"
+            :class="scope === 'hs300'
+              ? 'border-accent bg-accent/15 text-accent shadow-sm'
+              : 'border-ui-hairline bg-ui-surface text-ui-text-2 hover:border-ui-hairline-strong hover:text-ui-text hover:bg-ui-fill-hover'"
+            @click="handleSelectScope('hs300')"
+          >
+            <span>🏛️ 沪深300</span>
+          </button>
+          <div v-if="scope === 'sector_members'" class="flex items-center gap-1 rounded-lg border border-accent/50 bg-accent/15 px-2 py-0.5 text-xs font-semibold text-accent shadow-xs">
+            <span>🧬 {{ targetConcept }} 穿透</span>
+            <button type="button" class="ml-0.5 rounded hover:bg-accent/20 hover:text-white" @click="handleSelectScope('sectors')" title="退出穿透">✕</button>
+          </div>
         </div>
 
-        <!-- 顶部操作按钮 -->
-        <div class="flex flex-wrap items-center gap-2.5">
+        <!-- 右侧：核心执行按钮组 (集中布局，与筛选并列，触手可及！) -->
+        <div class="flex items-center gap-2">
+          <!-- 历史回测控制台入口 -->
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-ui-hairline bg-ui-card px-3 py-2 text-xs font-medium text-ui-text-2 hover:bg-ui-surface-hover hover:text-ui-text transition-colors"
+            class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-all shadow-xs"
+            :class="showBacktestDrawer 
+              ? 'border-accent/60 bg-accent/15 text-accent ring-1 ring-accent/30' 
+              : 'border-ui-hairline-strong bg-ui-surface text-ui-text hover:border-accent/50 hover:bg-ui-fill-hover hover:text-accent'"
             @click="showBacktestDrawer = !showBacktestDrawer"
           >
-            <svg class="h-4 w-4 text-purple-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <svg class="h-3.5 w-3.5" :class="showBacktestDrawer ? 'text-accent' : 'text-ui-text-2'" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
             </svg>
-            {{ showBacktestDrawer ? '收起回测' : '缠论历史回测' }}
+            <span>{{ showBacktestDrawer ? '收起回测 ▲' : '历史回测 ▼' }}</span>
           </button>
 
+          <!-- 一键全景扫描主操作 -->
           <button
             type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-purple-500 focus:outline-none focus:ring-2 focus:ring-purple-500/50 transition-colors disabled:opacity-50"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-accent/60 bg-accent/20 px-3.5 py-1.5 text-xs font-bold text-accent shadow-xs hover:bg-accent/30 hover:border-accent hover:text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed"
             :disabled="isScanning"
             @click="startScan()"
           >
-            <svg v-if="isScanning" class="h-4 w-4 animate-spin text-white" viewBox="0 0 24 24" fill="none">
+            <svg v-if="isScanning" class="h-3.5 w-3.5 animate-spin text-accent" viewBox="0 0 24 24" fill="none">
               <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
               <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
             </svg>
-            <svg v-else class="h-4 w-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <svg v-else class="h-3.5 w-3.5 text-accent" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
             </svg>
-            {{ isScanning ? '扫描中...' : '一键形态全景扫描' }}
+            <span>{{ isScanning ? '扫描中…' : '全景扫描' }}</span>
           </button>
         </div>
       </div>
 
-      <!-- 扫描进度条 -->
-      <div v-if="isScanning || scanProgress.stage" class="mt-4 pt-3 border-t border-ui-hairline">
-        <div class="flex items-center justify-between text-xs mb-1.5">
+      <!-- 扫描进度条 (紧凑嵌入控制台) -->
+      <div v-if="isScanning || scanProgress.stage" class="pt-2 border-t border-ui-hairline">
+        <div class="flex items-center justify-between text-xs mb-1">
           <span class="text-ui-text-2 font-medium">{{ scanProgress.stage || '准备就绪' }}</span>
-          <span class="text-purple-400 font-semibold tabular-nums">{{ scanProgress.percent }}%</span>
+          <span class="text-accent font-semibold tabular-nums">{{ scanProgress.percent }}%</span>
         </div>
         <div class="h-1.5 w-full overflow-hidden rounded-full bg-ui-hairline">
           <div
-            class="h-full bg-gradient-to-r from-purple-500 to-indigo-500 transition-all duration-300 rounded-full"
+            class="h-full bg-gradient-to-r from-accent to-emerald-400 transition-all duration-300 rounded-full"
             :style="{ width: `${scanProgress.percent}%` }"
           ></div>
         </div>
       </div>
-    </div>
 
-    <!-- 范围选择器与形态过滤栏 -->
-    <div class="flex flex-col gap-3 rounded-xl border border-ui-hairline bg-ui-surface p-4 sm:flex-row sm:items-center sm:justify-between">
-      <!-- 标的池切换 -->
-      <div class="flex flex-wrap items-center gap-1.5">
-        <span class="text-xs text-ui-text-3 font-medium mr-1">标的范围:</span>
-        <button
-          type="button"
-          class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
-          :class="scope === 'sectors' ? 'bg-purple-600 text-white' : 'bg-ui-card text-ui-text-2 hover:bg-ui-surface-hover'"
-          @click="handleSelectScope('sectors')"
-        >
-          📊 行业核心板块 (图形选板块)
-        </button>
-        <button
-          type="button"
-          class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
-          :class="scope === 'zz1000' ? 'bg-purple-600 text-white' : 'bg-ui-card text-ui-text-2 hover:bg-ui-surface-hover'"
-          @click="handleSelectScope('zz1000')"
-        >
-          🚀 中证1000 选股
-        </button>
-        <button
-          type="button"
-          class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
-          :class="scope === 'zz500' ? 'bg-purple-600 text-white' : 'bg-ui-card text-ui-text-2 hover:bg-ui-surface-hover'"
-          @click="handleSelectScope('zz500')"
-        >
-          🔬 中证500 选股
-        </button>
-        <button
-          type="button"
-          class="rounded-lg px-3 py-1.5 text-xs font-medium transition-colors"
-          :class="scope === 'hs300' ? 'bg-purple-600 text-white' : 'bg-ui-card text-ui-text-2 hover:bg-ui-surface-hover'"
-          @click="handleSelectScope('hs300')"
-        >
-          🏛️ 沪深300 选股
-        </button>
-        <div v-if="scope === 'sector_members'" class="flex items-center gap-1.5 rounded-lg border border-purple-500/30 bg-purple-500/10 px-2.5 py-1 text-xs text-purple-300">
-          <span>🧬 {{ targetConcept }} 成分股穿透</span>
-          <button type="button" class="text-purple-400 hover:text-white" @click="handleSelectScope('sectors')">✕</button>
+      <!-- 第二排：结果视图切换 + 形态分段筛选 + 统计微标一体条 -->
+      <div class="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-ui-hairline">
+        <div class="flex flex-wrap items-center gap-2">
+          <!-- 结果视图切换 (行业板块 vs 潜力个股) -->
+          <div class="flex items-center gap-1 rounded-lg border border-ui-hairline bg-ui-page p-0.5 shadow-inner">
+            <button
+              type="button"
+              class="flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-bold transition-all"
+              :class="resultTab === 'sectors' 
+                ? 'bg-ui-surface text-accent shadow-xs border border-ui-hairline-strong' 
+                : 'text-ui-text-2 hover:text-ui-text hover:bg-ui-fill-hover'"
+              @click="resultTab = 'sectors'"
+            >
+              <span>📊 行业板块</span>
+              <span class="rounded-full px-1.5 py-0.2 text-[10px] font-mono leading-none" :class="resultTab === 'sectors' ? 'bg-accent/20 text-accent font-bold' : 'bg-ui-fill-active text-ui-text-3'">
+                {{ sectorList.length }}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-bold transition-all"
+              :class="resultTab === 'stocks' 
+                ? 'bg-ui-surface text-accent shadow-xs border border-ui-hairline-strong' 
+                : 'text-ui-text-2 hover:text-ui-text hover:bg-ui-fill-hover'"
+              @click="resultTab = 'stocks'"
+            >
+              <span>🧬 潜力个股</span>
+              <span class="rounded-full px-1.5 py-0.2 text-[10px] font-mono leading-none" :class="resultTab === 'stocks' ? 'bg-accent/20 text-accent font-bold' : 'bg-ui-fill-active text-ui-text-3'">
+                {{ stockList.length }}
+              </span>
+            </button>
+          </div>
+
+          <div class="h-3.5 w-px bg-ui-hairline hidden sm:block"></div>
+
+          <!-- 形态分段筛选器 -->
+          <div class="flex items-center gap-1 rounded-lg border border-ui-hairline bg-ui-page p-0.5 shadow-inner">
+            <button
+              type="button"
+              class="rounded-md px-2.5 py-1 text-xs font-semibold transition-all"
+              :class="patternFilter === 'all' 
+                ? 'bg-ui-surface text-ui-text shadow-xs border border-ui-hairline-strong' 
+                : 'text-ui-text-3 hover:text-ui-text hover:bg-ui-fill-hover'"
+              @click="patternFilter = 'all'"
+            >
+              全部 ({{ (allBuy2.length + allBuy1.length) }})
+            </button>
+            <button
+              type="button"
+              class="rounded-md px-2.5 py-1 text-xs font-semibold transition-all"
+              :class="patternFilter === 'buy2' 
+                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 shadow-xs' 
+                : 'text-ui-text-3 hover:text-rose-400 hover:bg-ui-fill-hover'"
+              @click="patternFilter = 'buy2'"
+            >
+              🔥 类2买 ({{ allBuy2.length }})
+            </button>
+            <button
+              type="button"
+              class="rounded-md px-2.5 py-1 text-xs font-semibold transition-all"
+              :class="patternFilter === 'buy1' 
+                ? 'bg-teal-500/20 text-teal-300 border border-teal-500/40 shadow-xs' 
+                : 'text-ui-text-3 hover:text-teal-400 hover:bg-ui-fill-hover'"
+              @click="patternFilter = 'buy1'"
+            >
+              🌱 1买 ({{ allBuy1.length }})
+            </button>
+          </div>
         </div>
-      </div>
 
-      <!-- 形态过滤单选 -->
-      <div class="flex items-center gap-1.5 bg-ui-card p-1 rounded-lg border border-ui-hairline self-start sm:self-auto">
-        <button
-          type="button"
-          class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-          :class="patternFilter === 'all' ? 'bg-ui-surface text-ui-text shadow-sm' : 'text-ui-text-3 hover:text-ui-text'"
-          @click="patternFilter = 'all'"
-        >
-          全部 ({{ (allBuy2.length + allBuy1.length) }})
-        </button>
-        <button
-          type="button"
-          class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-          :class="patternFilter === 'buy2' ? 'bg-purple-600 text-white shadow-sm' : 'text-ui-text-3 hover:text-ui-text'"
-          @click="patternFilter = 'buy2'"
-        >
-          🔥 类2买确认 ({{ allBuy2.length }})
-        </button>
-        <button
-          type="button"
-          class="rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-          :class="patternFilter === 'buy1' ? 'bg-cyan-600 text-white shadow-sm' : 'text-ui-text-3 hover:text-ui-text'"
-          @click="patternFilter = 'buy1'"
-        >
-          🌱 1买初成 ({{ allBuy1.length }})
-        </button>
-      </div>
-    </div>
-
-    <!-- 统计指标小卡片 -->
-    <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
-      <div class="rounded-xl border border-ui-hairline bg-ui-surface p-3.5">
-        <div class="text-[11px] text-ui-text-3">已扫描标的池</div>
-        <div class="mt-1 text-xl font-bold tabular-nums text-ui-text">{{ totalScanned }}</div>
-      </div>
-      <div class="rounded-xl border border-purple-500/20 bg-purple-500/5 p-3.5">
-        <div class="text-[11px] text-purple-400">🔥 类2买确认 (即时介入)</div>
-        <div class="mt-1 text-xl font-bold tabular-nums text-purple-400">{{ buy2Count }}</div>
-      </div>
-      <div class="rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-3.5">
-        <div class="text-[11px] text-cyan-400">🌱 1买初成 (底背驰观察)</div>
-        <div class="mt-1 text-xl font-bold tabular-nums text-cyan-400">{{ buy1Count }}</div>
-      </div>
-      <div class="rounded-xl border border-ui-hairline bg-ui-surface p-3.5">
-        <div class="text-[11px] text-ui-text-3">平均背驰绿柱面积比</div>
-        <div class="mt-1 text-xl font-bold tabular-nums text-ui-text">{{ avgDivRatio }}</div>
+        <!-- 右侧：紧凑微型战报与指示信息 (取代臃肿的大方块卡片) -->
+        <div class="flex items-center gap-2 text-xs text-ui-text-3">
+          <span class="hidden md:inline-flex items-center gap-1.5">
+            <span>已扫池: <b class="text-ui-text font-mono">{{ totalScanned }}</b></span>
+            <span>·</span>
+            <span>均背驰比: <b class="text-accent font-mono">{{ avgDivRatio }}</b></span>
+            <span>·</span>
+          </span>
+          <span>当前显示 <b class="text-ui-text font-mono">{{ currentTabItems.length }}</b> 标的</span>
+        </div>
       </div>
     </div>
 
     <!-- 缠论历史回测抽屉 / 控制台 -->
-    <div v-if="showBacktestDrawer" class="rounded-xl border border-purple-500/30 bg-ui-surface p-4 sm:p-5 shadow-md">
+    <div v-if="showBacktestDrawer" class="rounded-xl border border-accent/40 bg-ui-surface p-4 sm:p-5 shadow-lg">
       <div class="flex items-center justify-between pb-3 border-b border-ui-hairline">
         <div class="flex items-center gap-2">
-          <span class="text-sm font-semibold text-ui-text">缠论类2买策略历史回测控制台</span>
-          <span class="text-xs text-ui-text-3">按历史出中枢1买底背驰 -> 突破放量 -> 回调不破前低买入验证</span>
+          <span class="rounded bg-accent/20 px-2 py-0.5 text-xs font-bold text-accent">历史回测</span>
+          <span class="text-sm font-bold text-ui-text">缠论类2买策略历史回测控制台</span>
+          <span class="hidden sm:inline text-xs text-ui-text-3">| 按出中枢1买底背驰 -> 放量突破 -> 回调不破前低买入验证</span>
         </div>
-        <button type="button" class="text-xs text-ui-text-3 hover:text-ui-text" @click="showBacktestDrawer = false">✕ 关闭</button>
+        <button
+          type="button"
+          class="rounded-lg border border-ui-hairline bg-ui-surface px-2.5 py-1 text-xs font-medium text-ui-text-2 hover:bg-ui-fill-hover hover:border-ui-hairline-strong hover:text-ui-text transition"
+          @click="showBacktestDrawer = false"
+        >
+          ✕ 收起回测
+        </button>
       </div>
 
       <!-- 回测配置控制行 1：标的池与时间区间 -->
       <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 mt-4">
         <div>
           <label class="block text-xs text-ui-text-3 mb-1 font-medium">回测标的池</label>
-          <select v-model="btUniverse" class="w-full rounded-lg border border-gray-700 bg-[#1e2430] px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500 shadow-sm">
-            <option value="sectors" class="bg-[#1e2430] text-white">行业核心板块 (32个核心行业)</option>
-            <option value="sector_members" class="bg-[#1e2430] text-white">半导体成分股 (穿透)</option>
-            <option value="zz1000" class="bg-[#1e2430] text-white">中证1000 样本股</option>
-            <option value="zz500" class="bg-[#1e2430] text-white">中证500 样本股</option>
-            <option value="hs300" class="bg-[#1e2430] text-white">沪深300 权重股</option>
+          <select v-model="btUniverse" class="w-full rounded-lg border border-ui-hairline-strong bg-ui-page px-3 py-2 text-xs font-medium text-ui-text focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/50 shadow-inner transition">
+            <option value="sectors" class="bg-ui-surface text-ui-text">行业核心板块 (32个核心行业)</option>
+            <option value="sector_members" class="bg-ui-surface text-ui-text">半导体成分股 (穿透)</option>
+            <option value="zz1000" class="bg-ui-surface text-ui-text">中证1000 样本股</option>
+            <option value="zz500" class="bg-ui-surface text-ui-text">中证500 样本股</option>
+            <option value="hs300" class="bg-ui-surface text-ui-text">沪深300 权重股</option>
           </select>
         </div>
         <div>
           <label class="block text-xs text-ui-text-3 mb-1 font-medium">时间跨度快捷预设</label>
-          <select :value="btTimeRangePreset" @change="handleTimePresetChange(($event.target as HTMLSelectElement).value as any)" class="w-full rounded-lg border border-gray-700 bg-[#1e2430] px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500 shadow-sm">
-            <option value="3m" class="bg-[#1e2430] text-white">近 3 个月 (90天短周期)</option>
-            <option value="6m" class="bg-[#1e2430] text-white">近 6 个月 (半年行情)</option>
-            <option value="1y" class="bg-[#1e2430] text-white">近 1 年 (完整年度走势)</option>
-            <option value="2y" class="bg-[#1e2430] text-white">近 2 年 (牛熊波段大周期)</option>
-            <option value="custom" class="bg-[#1e2430] text-white">自定义时间区间 ✎</option>
+          <select :value="btTimeRangePreset" @change="handleTimePresetChange(($event.target as HTMLSelectElement).value as any)" class="w-full rounded-lg border border-ui-hairline-strong bg-ui-page px-3 py-2 text-xs font-medium text-ui-text focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/50 shadow-inner transition">
+            <option value="3m" class="bg-ui-surface text-ui-text">近 3 个月 (90天短周期)</option>
+            <option value="6m" class="bg-ui-surface text-ui-text">近 6 个月 (半年行情)</option>
+            <option value="1y" class="bg-ui-surface text-ui-text">近 1 年 (完整年度走势)</option>
+            <option value="2y" class="bg-ui-surface text-ui-text">近 2 年 (牛熊波段大周期)</option>
+            <option value="custom" class="bg-ui-surface text-ui-text">自定义时间区间 ✎</option>
           </select>
         </div>
         <div>
@@ -707,7 +763,7 @@ onUnmounted(() => {
           <input
             type="date"
             v-model="btStartDate"
-            class="w-full rounded-lg border border-gray-700 bg-[#1e2430] px-3 py-1.5 text-xs text-white focus:outline-none focus:border-purple-500 shadow-sm"
+            class="w-full rounded-lg border border-ui-hairline-strong bg-ui-page px-3 py-1.5 text-xs font-medium text-ui-text focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/50 shadow-inner transition"
             @change="btTimeRangePreset = 'custom'"
           />
         </div>
@@ -716,7 +772,7 @@ onUnmounted(() => {
           <input
             type="date"
             v-model="btEndDate"
-            class="w-full rounded-lg border border-gray-700 bg-[#1e2430] px-3 py-1.5 text-xs text-white focus:outline-none focus:border-purple-500 shadow-sm"
+            class="w-full rounded-lg border border-ui-hairline-strong bg-ui-page px-3 py-1.5 text-xs font-medium text-ui-text focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/50 shadow-inner transition"
             @change="btTimeRangePreset = 'custom'"
           />
         </div>
@@ -726,50 +782,49 @@ onUnmounted(() => {
       <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 mt-3">
         <div>
           <label class="block text-xs text-ui-text-3 mb-1 font-medium">目标持股周期 (最长持仓)</label>
-          <select v-model="btMaxHoldDays" class="w-full rounded-lg border border-gray-700 bg-[#1e2430] px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500 shadow-sm">
-            <option :value="5" class="bg-[#1e2430] text-white">5 个交易日 (超短线快进快出)</option>
-            <option :value="10" class="bg-[#1e2430] text-white">10 个交易日 (两周快速波段)</option>
-            <option :value="15" class="bg-[#1e2430] text-white">15 个交易日 (单笔反弹标准周期)</option>
-            <option :value="25" class="bg-[#1e2430] text-white">25 个交易日 (类2买主升标准持仓)</option>
-            <option :value="40" class="bg-[#1e2430] text-white">40 个交易日 (次级别波段中线)</option>
-            <option :value="60" class="bg-[#1e2430] text-white">60 个交易日 (大级别趋势中长线)</option>
+          <select v-model="btMaxHoldDays" class="w-full rounded-lg border border-ui-hairline-strong bg-ui-page px-3 py-2 text-xs font-medium text-ui-text focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/50 shadow-inner transition">
+            <option :value="5" class="bg-ui-surface text-ui-text">5 个交易日 (超短线快进快出)</option>
+            <option :value="10" class="bg-ui-surface text-ui-text">10 个交易日 (两周快速波段)</option>
+            <option :value="15" class="bg-ui-surface text-ui-text">15 个交易日 (单笔反弹标准周期)</option>
+            <option :value="25" class="bg-ui-surface text-ui-text">25 个交易日 (类2买主升标准持仓)</option>
+            <option :value="40" class="bg-ui-surface text-ui-text">40 个交易日 (次级别波段中线)</option>
+            <option :value="60" class="bg-ui-surface text-ui-text">60 个交易日 (大级别趋势中长线)</option>
           </select>
         </div>
         <div>
           <label class="block text-xs text-ui-text-3 mb-1 font-medium">止盈目标位</label>
-          <select v-model="btTakeProfit" class="w-full rounded-lg border border-gray-700 bg-[#1e2430] px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500 shadow-sm">
-            <option :value="0.08" class="bg-[#1e2430] text-white">+8% 极速落袋防守</option>
-            <option :value="0.10" class="bg-[#1e2430] text-white">+10% 快速落袋</option>
-            <option :value="0.15" class="bg-[#1e2430] text-white">+15% 标准类2买主升</option>
-            <option :value="0.20" class="bg-[#1e2430] text-white">+20% 趋势波段</option>
-            <option :value="0.30" class="bg-[#1e2430] text-white">+30% 大级别主升浪</option>
+          <select v-model="btTakeProfit" class="w-full rounded-lg border border-ui-hairline-strong bg-ui-page px-3 py-2 text-xs font-medium text-ui-text focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/50 shadow-inner transition">
+            <option :value="0.08" class="bg-ui-surface text-ui-text">+8% 极速落袋防守</option>
+            <option :value="0.10" class="bg-ui-surface text-ui-text">+10% 快速落袋</option>
+            <option :value="0.15" class="bg-ui-surface text-ui-text">+15% 标准类2买主升</option>
+            <option :value="0.20" class="bg-ui-surface text-ui-text">+20% 趋势波段</option>
+            <option :value="0.30" class="bg-ui-surface text-ui-text">+30% 大级别主升浪</option>
           </select>
         </div>
         <div>
           <label class="block text-xs text-ui-text-3 mb-1 font-medium">最大止损位</label>
-          <select v-model="btStopLoss" class="w-full rounded-lg border border-gray-700 bg-[#1e2430] px-3 py-2 text-xs text-white focus:outline-none focus:border-purple-500 shadow-sm">
-            <option :value="0.03" class="bg-[#1e2430] text-white">-3% 极紧止损</option>
-            <option :value="0.05" class="bg-[#1e2430] text-white">-5% 破前低/支撑止损</option>
-            <option :value="0.08" class="bg-[#1e2430] text-white">-8% 宽幅容错</option>
-            <option :value="0.10" class="bg-[#1e2430] text-white">-10% 宽幅中线容忍</option>
+          <select v-model="btStopLoss" class="w-full rounded-lg border border-ui-hairline-strong bg-ui-page px-3 py-2 text-xs font-medium text-ui-text focus:outline-none focus:border-accent focus:ring-1 focus:ring-accent/50 shadow-inner transition">
+            <option :value="0.03" class="bg-ui-surface text-ui-text">-3% 极紧止损</option>
+            <option :value="0.05" class="bg-ui-surface text-ui-text">-5% 破前低/支撑止损</option>
+            <option :value="0.08" class="bg-ui-surface text-ui-text">-8% 宽幅容错</option>
+            <option :value="0.10" class="bg-ui-surface text-ui-text">-10% 宽幅中线容忍</option>
           </select>
         </div>
         <div class="flex items-end">
           <button
             type="button"
-            class="w-full rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-purple-500 transition-colors disabled:opacity-50 flex items-center justify-center gap-1.5 h-[34px]"
+            class="w-full rounded-lg border border-accent/60 bg-accent/25 px-4 py-2 text-xs font-bold text-accent shadow-md hover:bg-accent/35 hover:border-accent hover:text-white transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 h-[36px]"
             :disabled="btLoading"
             @click="runBacktest"
           >
-            <svg v-if="btLoading" class="h-4 w-4 animate-spin text-white" viewBox="0 0 24 24" fill="none">
+            <svg v-if="btLoading" class="h-4 w-4 animate-spin text-accent" viewBox="0 0 24 24" fill="none">
               <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
               <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
             </svg>
-            <svg v-else class="h-4 w-4 text-purple-200" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+            <svg v-else class="h-4 w-4 text-accent" fill="currentColor" viewBox="0 0 24 24">
+              <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
             </svg>
-            {{ btLoading ? '正在回测历史走势...' : '启动缠论历史回测' }}
+            <span>{{ btLoading ? '正在回测历史走势...' : '启动缠论历史回测' }}</span>
           </button>
         </div>
       </div>
@@ -785,30 +840,66 @@ onUnmounted(() => {
           <span class="text-[11px] text-ui-text-3">信号确认次日 09:30 开盘入场 · 真实撮合风控</span>
         </div>
 
+        <!-- 同期中证全指基准对比栏 -->
+        <div v-if="btResult.summary.benchmark_name" class="flex flex-wrap items-center justify-between rounded-lg bg-ui-page border border-ui-hairline-strong px-4 py-2.5 text-xs text-ui-text-2 gap-2 shadow-inner">
+          <div class="flex items-center gap-2.5 flex-wrap">
+            <span class="rounded bg-accent/20 px-2 py-0.5 text-[11px] font-bold text-accent border border-accent/30">同期大盘基准</span>
+            <span>{{ btResult.summary.benchmark_name }}: 
+              <b class="font-mono text-sm" :class="btResult.summary.benchmark_return >= 0 ? 'text-red-400' : 'text-emerald-400'">
+                {{ btResult.summary.benchmark_return >= 0 ? '+' : '' }}{{ btResult.summary.benchmark_return }}%
+              </b>
+              <span class="text-[11px] text-ui-text-3 font-mono"> (指数最大回撤 {{ btResult.summary.benchmark_max_drawdown }}%)</span>
+            </span>
+          </div>
+          <div class="flex items-center gap-3">
+            <span>策略超额 Alpha:
+              <b class="font-mono text-sm" :class="btResult.summary.portfolio_alpha >= 0 ? 'text-red-400' : 'text-emerald-400'">
+                {{ btResult.summary.portfolio_alpha >= 0 ? '+' : '' }}{{ btResult.summary.portfolio_alpha }}%
+              </b>
+            </span>
+            <span
+              class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+              :class="btResult.summary.portfolio_alpha >= 0 ? 'bg-red-500/20 text-red-300 border border-red-500/30' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'"
+            >
+              {{ btResult.summary.portfolio_alpha >= 0 ? '🏆 跑赢中证全指' : '⚠️ 跑输基准' }}
+            </span>
+          </div>
+        </div>
+
         <div class="grid grid-cols-2 sm:grid-cols-6 gap-3">
           <div class="rounded-lg bg-ui-card p-3">
             <div class="text-[10px] text-ui-text-3">回测交易总笔数</div>
             <div class="text-lg font-bold text-ui-text tabular-nums">{{ btResult.summary.total_trades }} 笔</div>
+            <div class="text-[10px] text-ui-text-3 mt-0.5">{{ btResult.summary.win_trades }} 胜 / {{ btResult.summary.total_trades - btResult.summary.win_trades }} 负</div>
           </div>
           <div class="rounded-lg bg-ui-card p-3">
             <div class="text-[10px] text-ui-text-3">策略胜率</div>
             <div class="text-lg font-bold text-emerald-400 tabular-nums">{{ btResult.summary.win_rate }}%</div>
+            <div class="text-[10px] text-ui-text-3 mt-0.5">盈亏比 {{ btResult.summary.profit_factor }}</div>
+          </div>
+          <div class="rounded-lg bg-ui-card p-3">
+            <div class="text-[10px] text-ui-text-3">组合真实收益率 (5槽)</div>
+            <div class="text-lg font-bold tabular-nums" :class="btResult.summary.portfolio_return >= 0 ? 'text-red-400' : 'text-emerald-400'">
+              {{ btResult.summary.portfolio_return >= 0 ? '+' : '' }}{{ btResult.summary.portfolio_return }}%
+            </div>
+            <div class="text-[10px] text-ui-text-3 mt-0.5">单利累计 {{ btResult.summary.total_return >= 0 ? '+' : '' }}{{ btResult.summary.total_return }}%</div>
+          </div>
+          <div class="rounded-lg bg-ui-card p-3">
+            <div class="text-[10px] text-ui-text-3">组合最大回撤</div>
+            <div class="text-lg font-bold text-amber-400 tabular-nums">{{ btResult.summary.max_drawdown }}%</div>
+            <div class="text-[10px] text-ui-text-3 mt-0.5">大盘基准 {{ btResult.summary.benchmark_max_drawdown }}%</div>
           </div>
           <div class="rounded-lg bg-ui-card p-3">
             <div class="text-[10px] text-ui-text-3">平均每笔收益率</div>
-            <div class="text-lg font-bold text-purple-400 tabular-nums">{{ btResult.summary.avg_pnl >= 0 ? '+' : '' }}{{ btResult.summary.avg_pnl }}%</div>
-          </div>
-          <div class="rounded-lg bg-ui-card p-3">
-            <div class="text-[10px] text-ui-text-3">累计总收益</div>
-            <div class="text-lg font-bold tabular-nums" :class="btResult.summary.total_return >= 0 ? 'text-emerald-400' : 'text-rose-400'">{{ btResult.summary.total_return >= 0 ? '+' : '' }}{{ btResult.summary.total_return }}%</div>
-          </div>
-          <div class="rounded-lg bg-ui-card p-3">
-            <div class="text-[10px] text-ui-text-3">盈亏比 / 最大回撤</div>
-            <div class="text-lg font-bold text-ui-text tabular-nums">{{ btResult.summary.profit_factor }} / {{ btResult.summary.max_drawdown }}%</div>
+            <div class="text-lg font-bold tabular-nums" :class="btResult.summary.avg_pnl >= 0 ? 'text-red-400' : 'text-emerald-400'">
+              {{ btResult.summary.avg_pnl >= 0 ? '+' : '' }}{{ btResult.summary.avg_pnl }}%
+            </div>
+            <div class="text-[10px] text-ui-text-3 mt-0.5">含保本与跟踪止盈</div>
           </div>
           <div class="rounded-lg bg-ui-card p-3">
             <div class="text-[10px] text-ui-text-3">平均持仓天数</div>
             <div class="text-lg font-bold text-amber-400 tabular-nums">{{ btResult.summary.avg_hold_days ?? '—' }} 天</div>
+            <div class="text-[10px] text-ui-text-3 mt-0.5">周期上限 {{ btResult.summary.max_hold_days }} 天</div>
           </div>
         </div>
 
@@ -832,7 +923,7 @@ onUnmounted(() => {
                     :href="baiduStockUrl(tr.code, tr.name)"
                     target="_blank"
                     rel="noopener"
-                    class="hover:text-purple-400 hover:underline inline-flex items-center gap-1 text-ui-text"
+                    class="hover:text-accent hover:underline inline-flex items-center gap-1 text-ui-text"
                     :title="`在外部行情中查看 ${tr.name}`"
                   >
                     <span>{{ tr.name }}</span>
@@ -856,50 +947,15 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- 标的列表展示区（板块与股票子 TAB 切换，带高度控制） -->
+    <!-- 标的列表展示区 (自适应可滚动高度，防止页面无限堆叠) -->
     <div class="space-y-3">
-      <!-- 列表子 TAB 导航条 -->
-      <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between border-b border-ui-hairline pb-2.5">
-        <div class="flex items-center gap-2">
-          <button
-            type="button"
-            class="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all"
-            :class="resultTab === 'sectors' ? 'bg-purple-600 text-white shadow-sm' : 'bg-ui-card text-ui-text-2 hover:bg-ui-surface-hover hover:text-ui-text'"
-            @click="resultTab = 'sectors'"
-          >
-            <span>📊 行业核心板块</span>
-            <span class="rounded-full px-1.5 py-0.5 text-[10px] leading-none" :class="resultTab === 'sectors' ? 'bg-white/20 text-white' : 'bg-ui-hairline text-ui-text-3'">
-              {{ sectorList.length }}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            class="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all"
-            :class="resultTab === 'stocks' ? 'bg-purple-600 text-white shadow-sm' : 'bg-ui-card text-ui-text-2 hover:bg-ui-surface-hover hover:text-ui-text'"
-            @click="resultTab = 'stocks'"
-          >
-            <span>🧬 潜力个股列表</span>
-            <span class="rounded-full px-1.5 py-0.5 text-[10px] leading-none" :class="resultTab === 'stocks' ? 'bg-white/20 text-white' : 'bg-ui-hairline text-ui-text-3'">
-              {{ stockList.length }}
-            </span>
-          </button>
-        </div>
-
-        <div class="text-xs text-ui-text-3 flex items-center gap-2">
-          <span>当前显示 {{ currentTabItems.length }} 个标的</span>
-          <span>·</span>
-          <span>点击标的名称可直接跳转行情 ↗</span>
-        </div>
-      </div>
-
-      <!-- 标的卡片列表容器 (自适应可滚动高度，防止页面无限堆叠) -->
+      <!-- 标的卡片列表容器 -->
       <div v-if="currentTabItems.length > 0" class="max-h-[640px] overflow-y-auto pr-1 space-y-3">
         <div
           v-for="item in currentTabItems"
           :key="item.code"
-          class="rounded-xl border bg-ui-surface p-4 transition-all hover:border-purple-500/40 hover:shadow-sm"
-          :class="item.pattern === 'buy2_prime' ? 'border-purple-500/30' : 'border-ui-hairline'"
+          class="rounded-xl border bg-ui-surface p-4 transition-all hover:border-accent/50 hover:shadow-sm"
+          :class="item.pattern === 'buy2_prime' ? 'border-accent/40 bg-accent/[0.03]' : 'border-ui-hairline'"
         >
           <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <!-- 标的名称与状态 -->
@@ -910,7 +966,7 @@ onUnmounted(() => {
                     :href="item.is_sector ? baiduIndexUrl(item.code, item.name) : baiduStockUrl(item.code, item.name)"
                     target="_blank"
                     rel="noopener"
-                    class="text-base font-bold text-ui-text hover:text-purple-400 hover:underline transition-colors inline-flex items-center gap-1"
+                    class="text-base font-bold text-ui-text hover:text-accent hover:underline transition-colors inline-flex items-center gap-1"
                     :title="`在外部行情中查看 ${item.name} (${item.code})`"
                   >
                     <span>{{ item.name }}</span>
@@ -922,17 +978,17 @@ onUnmounted(() => {
                     :href="item.is_sector ? baiduIndexUrl(item.code, item.name) : baiduStockUrl(item.code, item.name)"
                     target="_blank"
                     rel="noopener"
-                    class="text-xs text-ui-text-3 font-mono hover:text-purple-400"
+                    class="text-xs text-ui-text-3 font-mono hover:text-accent"
                   >
                     ({{ item.code }})
                   </a>
                   <span
                     class="rounded px-2 py-0.5 text-[11px] font-semibold"
-                    :class="item.pattern === 'buy2_prime' ? 'bg-purple-500/15 text-purple-400 border border-purple-500/30' : 'bg-cyan-500/15 text-cyan-400 border border-cyan-500/30'"
+                    :class="item.pattern === 'buy2_prime' ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30' : 'bg-teal-500/15 text-teal-300 border border-teal-500/30'"
                   >
                     {{ item.pattern_label }}
                   </span>
-                  <span v-if="item.is_sector" class="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-400">板块</span>
+                  <span v-if="item.is_sector" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 border border-amber-500/30">板块</span>
                 </div>
                 <div class="mt-1 text-xs text-ui-text-3">
                   {{ item.details }}
@@ -943,7 +999,7 @@ onUnmounted(() => {
             <!-- 价格与操作 -->
             <div class="flex items-center gap-4 self-end sm:self-auto">
               <div class="text-right">
-                <div class="text-sm font-bold tabular-nums text-ui-text">¥{{ item.last_price }}</div>
+                <div class="text-sm font-bold tabular-nums text-ui-text">¥{{ fmtPrice(item.last_price, item.code, item.name) }}</div>
                 <div class="text-xs font-semibold tabular-nums" :class="item.change_pct >= 0 ? 'text-red-400' : 'text-emerald-400'">
                   {{ item.change_pct >= 0 ? '+' : '' }}{{ item.change_pct }}%
                 </div>
@@ -954,19 +1010,19 @@ onUnmounted(() => {
                 <button
                   v-if="item.is_sector"
                   type="button"
-                  class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 transition-colors"
+                  class="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-bold text-amber-300 hover:bg-amber-500/20 hover:border-amber-400 hover:text-white transition-all shadow-xs"
                   @click="drillIntoConcept(item.name)"
                   title="穿透扫描该板块全部成分股中的类2买标的"
                 >
-                  🧬 选板块成分股
+                  <span>🧬 选成分股</span>
                 </button>
 
                 <button
                   type="button"
-                  class="rounded-lg border border-purple-500/30 bg-purple-500/10 px-3 py-1.5 text-xs font-medium text-purple-300 hover:bg-purple-500/20 transition-colors"
+                  class="inline-flex items-center gap-1.5 rounded-lg border border-accent/50 bg-accent/15 px-3 py-1.5 text-xs font-bold text-accent hover:bg-accent/25 hover:border-accent hover:text-white transition-all shadow-xs"
                   @click="openChart(item)"
                 >
-                  📈 查看缠论K线
+                  <span>📈 缠论K线</span>
                 </button>
               </div>
             </div>
@@ -977,21 +1033,21 @@ onUnmounted(() => {
             <div>
               <span class="text-ui-text-3 text-[10px] block">1买筑底位 (日期)</span>
               <span class="font-semibold text-ui-text tabular-nums">
-                ¥{{ item.buy1_price ?? '—' }}
+                ¥{{ item.buy1_price != null ? fmtPrice(item.buy1_price, item.code, item.name) : '—' }}
                 <span class="text-[10px] text-ui-text-3 font-normal" v-if="item.buy1_date">({{ item.buy1_date.slice(5) }})</span>
               </span>
             </div>
             <div>
               <span class="text-ui-text-3 text-[10px] block">1买后反弹高点</span>
-              <span class="font-semibold text-ui-text tabular-nums">¥{{ item.rebound_high ?? '—' }}</span>
+              <span class="font-semibold text-ui-text tabular-nums">¥{{ item.rebound_high != null ? fmtPrice(item.rebound_high, item.code, item.name) : '—' }}</span>
             </div>
             <div>
               <span class="text-ui-text-3 text-[10px] block">回踩支撑低点 (不破前低)</span>
-              <span class="font-semibold text-emerald-400 tabular-nums">¥{{ item.pullback_low ?? '—' }}</span>
+              <span class="font-semibold text-emerald-400 tabular-nums">¥{{ item.pullback_low != null ? fmtPrice(item.pullback_low, item.code, item.name) : '—' }}</span>
             </div>
             <div>
               <span class="text-ui-text-3 text-[10px] block">建议防守止损位</span>
-              <span class="font-semibold text-rose-400 tabular-nums">¥{{ item.stop_loss ?? '—' }}</span>
+              <span class="font-semibold text-rose-400 tabular-nums">¥{{ item.stop_loss != null ? fmtPrice(item.stop_loss, item.code, item.name) : '—' }}</span>
             </div>
             <div>
               <span class="text-ui-text-3 text-[10px] block">MACD绿柱背驰比 (Sb / Sa)</span>
@@ -1016,17 +1072,17 @@ onUnmounted(() => {
         <div class="mt-4 flex items-center justify-center gap-3">
           <button
             type="button"
-            class="rounded-lg bg-purple-600 px-4 py-2 text-xs font-semibold text-white hover:bg-purple-500"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-accent/60 bg-accent/20 px-4 py-2 text-xs font-bold text-accent shadow-sm hover:bg-accent/30 hover:border-accent hover:text-white transition-all"
             @click="startScan()"
           >
-            立即开始全景扫描
+            <span>🚀 立即开始全景扫描</span>
           </button>
           <button
             type="button"
-            class="rounded-lg border border-ui-hairline bg-ui-card px-4 py-2 text-xs font-medium text-ui-text-2 hover:bg-ui-surface-hover hover:text-ui-text"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-ui-hairline-strong bg-ui-surface px-4 py-2 text-xs font-semibold text-ui-text hover:bg-ui-fill-hover hover:border-accent/40 hover:text-accent transition-all shadow-xs"
             @click="resultTab = resultTab === 'sectors' ? 'stocks' : 'sectors'"
           >
-            切换到{{ resultTab === 'sectors' ? '潜力个股' : '板块列表' }}
+            <span>切换到{{ resultTab === 'sectors' ? '潜力个股' : '板块列表' }}</span>
           </button>
         </div>
       </div>
@@ -1044,30 +1100,31 @@ onUnmounted(() => {
           <div class="flex items-center gap-3">
             <span class="text-lg font-bold text-ui-text">{{ chartName }}</span>
             <span class="text-xs text-ui-text-3 font-mono">({{ chartCode }})</span>
-            <span class="rounded bg-purple-500/10 px-2 py-0.5 text-xs text-purple-400">
+            <span class="rounded bg-accent/15 px-2 py-0.5 text-xs font-bold text-accent border border-accent/30">
               缠论日K线分析 · 笔折线 / 中枢 / MACD 面积
             </span>
           </div>
           <button
             type="button"
-            class="rounded-lg p-1.5 text-ui-text-3 hover:bg-ui-card hover:text-ui-text transition-colors"
+            class="rounded-lg border border-ui-hairline p-1.5 text-ui-text-3 hover:bg-ui-fill-hover hover:border-ui-hairline-strong hover:text-ui-text transition-colors"
             @click="closeChart"
+            title="关闭窗口"
           >
             ✕
           </button>
         </div>
 
         <!-- 形态关键点详情横条 -->
-        <div v-if="currentChartData?.pattern_info" class="my-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-purple-500/10 border border-purple-500/20 px-3 py-2 text-xs text-purple-300">
+        <div v-if="currentChartData?.pattern_info" class="my-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-accent/10 border border-accent/20 px-3 py-2 text-xs text-ui-text-2">
           <div class="flex items-center gap-2">
-            <span class="font-bold text-purple-400">{{ currentChartData.pattern_info.pattern_label }}</span>
+            <span class="font-bold text-accent">{{ currentChartData.pattern_info.pattern_label }}</span>
             <span class="text-ui-text-2">{{ currentChartData.pattern_info.details }}</span>
           </div>
           <div class="flex flex-wrap items-center gap-3 tabular-nums font-mono text-[11px]">
             <span>1买低点: <b class="text-cyan-400">¥{{ currentChartData.pattern_info.buy1_price }}</b></span>
             <span>回踩支撑: <b class="text-emerald-400">¥{{ currentChartData.pattern_info.pullback_low }}</b></span>
             <span>防守止损: <b class="text-rose-400">¥{{ currentChartData.pattern_info.stop_loss }}</b></span>
-            <span>背驰比: <b class="text-purple-300">{{ currentChartData.pattern_info.divergence_ratio }}</b></span>
+            <span>背驰比: <b class="text-amber-400">{{ currentChartData.pattern_info.divergence_ratio }}</b></span>
           </div>
         </div>
 
@@ -1090,7 +1147,7 @@ onUnmounted(() => {
         <!-- ECharts 容器 -->
         <div class="relative flex-1 min-h-0 w-full">
           <div v-if="chartLoading" class="absolute inset-0 z-10 flex items-center justify-center bg-ui-surface/60 backdrop-blur-xs">
-            <div class="flex items-center gap-2 text-xs text-purple-400">
+            <div class="flex items-center gap-2 text-xs text-accent">
               <svg class="h-5 w-5 animate-spin" viewBox="0 0 24 24" fill="none">
                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>

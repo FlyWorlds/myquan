@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { ConceptDetailPayload, ConceptLeaderScoresPayload } from '~/types/sectors'
 import { baiduStockUrl } from '~/utils/stockLink'
+import { fmtPrice } from '~/utils/format'
 
 const route = useRoute()
 const { fetchConceptDetail, fetchConceptLeaderScores } = useSectorsApi()
@@ -223,7 +224,7 @@ watch(conceptName, async () => {
                   </StockNameHover>
                 </td>
                 <td class="py-2 text-right font-semibold text-watch-up">+{{ l.return_pct.toFixed(2) }}%</td>
-                <td class="py-2 text-right">{{ l.livePrice != null ? l.livePrice.toFixed(2) : '-' }}</td>
+                <td class="py-2 text-right">{{ l.livePrice != null ? fmtPrice(l.livePrice, l.code, l.name) : '-' }}</td>
                 <td
                   class="py-2 text-right font-semibold"
                   :class="(l.liveChgPct ?? 0) >= 0 ? 'text-watch-up' : 'text-watch-down'"
@@ -255,7 +256,7 @@ watch(conceptName, async () => {
               </a>
             </StockNameHover>
             <template v-if="sectors?.quotes?.[m.code]">
-              · {{ sectors.quotes[m.code].price?.toFixed(2) }}
+              · {{ fmtPrice(sectors.quotes[m.code].price, m.code, m.name) }}
               <span :class="(sectors.quotes[m.code].chgPct ?? 0) >= 0 ? 'text-watch-up' : 'text-watch-down'">
                 {{ sectors.quotes[m.code].chgPct != null ? `${sectors.quotes[m.code].chgPct!.toFixed(2)}%` : '' }}
               </span>
@@ -351,7 +352,7 @@ watch(conceptName, async () => {
                 <td class="py-2 text-right">
                   {{
                     sectors?.quotes?.[l.code]?.price != null
-                      ? sectors.quotes[l.code].price!.toFixed(2)
+                      ? fmtPrice(sectors.quotes[l.code].price, l.code, l.name)
                       : '-'
                   }}
                 </td>
