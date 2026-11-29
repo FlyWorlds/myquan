@@ -14678,6 +14678,12 @@ def cmd_watch(args: argparse.Namespace) -> None:
     threading.Thread(
         target=_watch_cold_boot, name="watch-cold-boot", daemon=True
     ).start()
+    try:
+        from chan_signal_monitor import start_chan_signal_monitor
+
+        start_chan_signal_monitor(stop=stop)
+    except Exception as e:  # noqa: BLE001
+        print(f"[{_now()}] 缠论ETF微信监听启动失败（继续）: {e}")
     if _watch_ui_dist_ready():
         print(f"前端静态: http://{host}:{port}/ （watch-ui/dist）")
     else:

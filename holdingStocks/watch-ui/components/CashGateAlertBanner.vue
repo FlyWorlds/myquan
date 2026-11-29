@@ -4,6 +4,9 @@ import { fmtNum } from '~/utils/format'
 
 const props = defineProps<{
   account?: WatchAccount | null
+  compact?: boolean
+  hideLink?: boolean
+  externalCurrent?: TimingCurrent | null
 }>()
 
 interface TimingCurrent {
@@ -47,7 +50,8 @@ interface TimingCurrent {
   }
 }
 
-const current = ref<TimingCurrent | null>(null)
+const fetchedCurrent = ref<TimingCurrent | null>(null)
+const current = computed(() => props.externalCurrent ?? fetchedCurrent.value)
 const loading = ref(false)
 const collapsed = ref(false)
 const lastFetched = ref<string>('')
@@ -90,7 +94,7 @@ async function fetchTimingState() {
   try {
     const res = await $fetch<{ current?: TimingCurrent }>('/api/strategy35/timing-state')
     if (res?.current) {
-      current.value = res.current
+      fetchedCurrent.value = res.current
       lastFetched.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
     }
   } catch (err) {
@@ -109,8 +113,41 @@ onMounted(() => {
 </script>
 
 <template>
+  <!-- 持仓盯盘页：仅保留单个可点击「建议仓位」入口，点击进入多维空仓 Tab -->
+  <NuxtLink
+    v-if="compact && current"
+    to="/cash-gate"
+    class="inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition-all hover:border-accent hover:text-accent"
+    :class="{
+      'border-red-500/60 bg-red-950/35 text-red-200': current.tier === 1 || isOverweight,
+      'border-amber-500/50 bg-amber-950/25 text-amber-200': current.tier === 2 && !isOverweight,
+      'border-yellow-500/40 bg-ui-surface text-yellow-200': current.tier === 3 && !isOverweight,
+      'border-emerald-500/40 bg-ui-surface text-ui-text': current.tier === 4 && !isOverweight,
+    }"
+    title="点击进入多维空仓详情"
+  >
+    <span
+      class="inline-block h-2 w-2 rounded-full"
+      :class="{
+        'bg-red-400 animate-pulse': current.tier === 1 || isOverweight,
+        'bg-amber-400': current.tier === 2 && !isOverweight,
+        'bg-yellow-400': current.tier === 3 && !isOverweight,
+        'bg-emerald-400': current.tier === 4 && !isOverweight,
+      }"
+    />
+    <span>建议仓位</span>
+    <span class="font-mono font-bold text-accent">≤ {{ suggestedPct }}%</span>
+    <span
+      v-if="isOverweight"
+      class="rounded bg-red-500/25 px-1.5 py-0.5 text-[10px] font-mono text-red-300"
+    >
+      超限
+    </span>
+    <span class="text-[11px] opacity-70">↗</span>
+  </NuxtLink>
+
   <div
-    v-if="current"
+    v-else-if="current"
     class="mb-4 overflow-hidden rounded-xl border transition-all duration-300 shadow-sm"
     :class="{
       'border-red-500/50 bg-gradient-to-r from-red-950/30 via-ui-surface to-ui-surface text-red-100': current.tier === 1 || isOverweight,
@@ -207,6 +244,7 @@ onMounted(() => {
       <!-- 右侧行动与快捷折叠 -->
       <div class="flex items-center gap-2 shrink-0">
         <NuxtLink
+          v-if="!hideLink"
           to="/cash-gate"
           class="btn inline-flex items-center gap-1.5 text-xs font-bold border border-ui-hairline hover:border-accent hover:text-accent bg-ui-surface-2 px-3 py-1.5 rounded-lg transition"
         >

@@ -584,7 +584,7 @@ function categoryBadgeClass(cat: string): string {
                 <td class="py-3 pl-3 pr-4 text-center font-sans">
                   <div class="flex items-center justify-center gap-2">
                     <NuxtLink
-                      :to="`/?tab=strategy2&symbol=${row.symbol}`"
+                      :to="{ path: '/', query: { tab: 'strategy2', symbol: row.symbol || row.code } }"
                       class="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20 transition-all flex items-center gap-1 shadow-xs"
                       title="载入缠论 2 进行走势中枢与买卖点分析"
                     >
@@ -857,7 +857,7 @@ function categoryBadgeClass(cat: string): string {
           <div class="flex items-center justify-between pt-2 border-t border-ui-hairline">
             <span class="text-[11px] text-ui-text-3">建于 {{ plan.created_at.slice(0, 10) }}</span>
             <NuxtLink
-              :to="`/?tab=strategy2&symbol=${plan.symbol}`"
+              :to="{ path: '/', query: { tab: 'strategy2', symbol: plan.symbol || plan.code } }"
               class="text-xs text-accent hover:underline flex items-center gap-1 font-semibold"
             >
               <span>📊 缠论走势核对</span>

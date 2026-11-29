@@ -5,14 +5,24 @@ import { sellAlerts } from '~/utils/sellAlerts'
 import { selectionRows } from '~/utils/selectionRows'
 import { createAlertPriceOrder, stickAlertRows } from '~/utils/alertBoard'
 
+const route = useRoute()
 const store = useWatchStore()
 const { error: databaseError } = useDatabaseHoldings()
 const { snapshot, strategies, wsStatus, wsDisconnected, privacyHidden } = storeToRefs(store)
 
+function requestedTabFromQuery(): string | null {
+  const qTab = typeof route.query.tab === 'string' ? route.query.tab.trim() : ''
+  if (qTab) return qTab
+  if (typeof route.query.symbol === 'string' && route.query.symbol.trim()) {
+    return 'strategy2'
+  }
+  return null
+}
+
 const activeTab = ref('holdings')
 
 if (import.meta.client) {
-  activeTab.value = localStorage.getItem('holdings_active_tab') || 'holdings'
+  activeTab.value = requestedTabFromQuery() || localStorage.getItem('holdings_active_tab') || 'holdings'
 }
 
 function storedOption<T extends string>(key: string, fallback: T, allowed: readonly T[]): T {
@@ -81,12 +91,28 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => [route.query.tab, route.query.symbol],
+  () => {
+    const target = requestedTabFromQuery()
+    if (target && validTabIds.value.has(target)) {
+      activeTab.value = target
+    }
+  },
+  { immediate: true },
+)
+
 watch(activeTab, (v) => {
   if (!import.meta.client) return
   try {
     localStorage.setItem('holdings_active_tab', v)
   } catch {
     /* ignore */
+  }
+  if (v === 'strategy2' || v === 'chan_analysis') {
+    nextTick(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
   }
 })
 
@@ -260,45 +286,47 @@ const closedCount = computed(() => closedHoldings.value.length)
       </div>
     </header>
 
-    <!-- 多维空仓全局风控与仓位控制警示条 -->
-    <CashGateAlertBanner :account="snapshot?.account" />
-
-    <nav class="mb-4 flex flex-wrap gap-2" role="tablist" aria-label="盯盘视图">
-      <button
-        type="button"
-        role="tab"
-        class="tab-pill"
-        :class="activeTab === 'holdings' ? 'tab-pill-active' : 'tab-pill-idle'"
-        :aria-selected="activeTab === 'holdings'"
-        @click="activeTab = 'holdings'"
-      >
-        持仓
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="tab-pill flex items-center gap-1.5"
-        :class="activeTab === 'strategy2' || activeTab === 'chan_analysis' ? 'tab-pill-active' : 'tab-pill-idle'"
-        :aria-selected="activeTab === 'strategy2' || activeTab === 'chan_analysis'"
-        @click="activeTab = 'strategy2'"
-      >
-        <span class="inline-block h-2 w-2 rounded-full bg-emerald-400"></span>
-        缠论2分析 (ETF)
-      </button>
-      <template v-for="tab in strategyTabs" :key="tab.id">
+    <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <nav class="flex flex-wrap gap-2" role="tablist" aria-label="盯盘视图">
         <button
-          v-if="tab.id !== 'strategy2'"
           type="button"
           role="tab"
           class="tab-pill"
-          :class="activeTab === tab.id ? 'tab-pill-active' : 'tab-pill-idle'"
-          :aria-selected="activeTab === tab.id"
-          @click="activeTab = tab.id"
+          :class="activeTab === 'holdings' ? 'tab-pill-active' : 'tab-pill-idle'"
+          :aria-selected="activeTab === 'holdings'"
+          @click="activeTab = 'holdings'"
         >
-          {{ tab.label }}
+          持仓
         </button>
-      </template>
-    </nav>
+        <button
+          type="button"
+          role="tab"
+          class="tab-pill flex items-center gap-1.5"
+          :class="activeTab === 'strategy2' || activeTab === 'chan_analysis' ? 'tab-pill-active' : 'tab-pill-idle'"
+          :aria-selected="activeTab === 'strategy2' || activeTab === 'chan_analysis'"
+          @click="activeTab = 'strategy2'"
+        >
+          <span class="inline-block h-2 w-2 rounded-full bg-emerald-400"></span>
+          缠论2分析 (ETF)
+        </button>
+        <template v-for="tab in strategyTabs" :key="tab.id">
+          <button
+            v-if="tab.id !== 'strategy2'"
+            type="button"
+            role="tab"
+            class="tab-pill"
+            :class="activeTab === tab.id ? 'tab-pill-active' : 'tab-pill-idle'"
+            :aria-selected="activeTab === tab.id"
+            @click="activeTab = tab.id"
+          >
+            {{ tab.label }}
+          </button>
+        </template>
+      </nav>
+
+      <!-- 仅保留单个建议仓位入口，点击进入多维空仓板块 -->
+      <CashGateAlertBanner :account="snapshot?.account" compact />
+    </div>
 
     <div v-if="loading" class="card flex items-center justify-center gap-3 p-8 text-sm text-ui-text-2">
       <span class="inline-block h-5 w-5 animate-spin rounded-full border-2 border-ui-text-3 border-t-accent" />

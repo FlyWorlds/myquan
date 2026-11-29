@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import * as echarts from 'echarts'
 import { isEtf, priceDigits, fmtPrice, fmtNum } from '~/utils/format'
 
@@ -68,8 +68,31 @@ const addError = ref('')
 
 // 图表数据状态
 const loading = ref(false)
+const refreshing = ref(false)
 const chartData = ref<any>(null)
 const errorMsg = ref('')
+
+// 定时刷新与新信号提醒状态
+const REFRESH_STORAGE_KEY = 'chan_etf_auto_refresh_sec'
+const NOTIFY_STORAGE_KEY = 'chan_etf_desktop_notify'
+const autoRefreshSec = ref<number>(15)
+const countdownSec = ref<number>(15)
+const lastUpdatedAt = ref<string>('')
+const desktopNotifyEnabled = ref(false)
+const signalAlert = ref<{
+  symbol: string
+  name: string
+  code: string
+  period: string
+  label: string
+  date: string
+  desc: string
+  detectedAt: string
+} | null>(null)
+const lastSeenMarkers = new Map<string, string>()
+let chartRequestSeq = 0
+let autoRefreshTimer: ReturnType<typeof setInterval> | null = null
+let poolRefreshTick = 0
 
 const chartEl = ref<HTMLDivElement | null>(null)
 let myChart: echarts.ECharts | null = null
@@ -89,6 +112,10 @@ const currentStock = computed(() => {
 // 标的价格显示精度：ETF 基金自动保留 3 位小数，普通股票保留 2 位小数
 const pricePrecision = computed(() => priceDigits(currentSymbol.value, currentStock.value?.name))
 
+// 微信监听状态
+const monitorStatus = ref<any>(null)
+const testPushMsg = ref('')
+
 // 初始化与持久化 ETF 池
 function initStockPool() {
   if (!import.meta.client) return
@@ -107,7 +134,7 @@ function initStockPool() {
   if (!stockPool.value.length) {
     stockPool.value = [...DEFAULT_STOCKS]
     currentSymbol.value = stockPool.value[0].symbol
-    saveStockPool()
+    saveStockPool({ syncRemote: false })
   }
 
   // 若路由指定了标的参数，优先切换
@@ -120,19 +147,108 @@ function initStockPool() {
           code: sym.replace(/^[a-z]+/, ''),
           name: sym,
         })
-        saveStockPool()
+        saveStockPool({ syncRemote: false })
       }
       currentSymbol.value = sym
     }
   }
+  void syncPoolWithBackend()
 }
 
-function saveStockPool() {
+async function syncPoolWithBackend() {
+  if (!import.meta.client) return
+  try {
+    const resp = await fetch('/api/strategy2/chan-pool')
+    const data = await resp.json()
+    if (data?.status !== 'ok' || !Array.isArray(data.pool)) return
+    if (data.from_default) {
+      // 远端尚未保存自定义池时，把浏览器里已自选的关注持仓池同步给后端监听
+      await pushPoolToBackend(stockPool.value)
+    } else if (data.pool.length > 0) {
+      const existingBySym = new Map(stockPool.value.map((s) => [s.symbol, s]))
+      const merged: StockItem[] = data.pool.map((item: StockItem) => ({
+        ...item,
+        last_price: existingBySym.get(item.symbol)?.last_price ?? item.last_price,
+        change_pct: existingBySym.get(item.symbol)?.change_pct ?? item.change_pct,
+      }))
+      // 保留路由临时带入的标的
+      const routeSym = route.query.symbol ? String(route.query.symbol).toLowerCase().trim() : ''
+      if (routeSym && !merged.some((s) => s.symbol === routeSym)) {
+        const existingRoute = existingBySym.get(routeSym)
+        merged.unshift(existingRoute ? { ...existingRoute } : { symbol: routeSym, code: routeSym.replace(/^[a-z]+/, ''), name: routeSym })
+        await pushPoolToBackend(merged)
+      }
+      stockPool.value = merged
+      if (!merged.some((s) => s.symbol === currentSymbol.value)) {
+        currentSymbol.value = merged[0].symbol
+        void loadChartData()
+      }
+      localStorage.setItem('user_chan_etf_pool', JSON.stringify(merged))
+    }
+  } catch {
+    /* ignore */
+  } finally {
+    void fetchMonitorStatus()
+  }
+}
+
+async function pushPoolToBackend(pool: StockItem[]) {
+  try {
+    await fetch('/api/strategy2/chan-pool', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pool: pool.map((s) => ({ symbol: s.symbol, code: s.code, name: s.name })),
+      }),
+    })
+  } catch {
+    /* ignore */
+  }
+}
+
+async function fetchMonitorStatus() {
+  try {
+    const resp = await fetch('/api/strategy2/chan-monitor/status')
+    const data = await resp.json()
+    if (data?.status === 'ok') {
+      monitorStatus.value = data
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+async function sendTestWechatSignal() {
+  testPushMsg.value = '发送中…'
+  try {
+    const resp = await fetch('/api/strategy2/chan-monitor/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: currentSymbol.value,
+        period: currentPeriod.value === '30m' ? '30m' : 'daily',
+      }),
+    })
+    const data = await resp.json()
+    testPushMsg.value = data?.detail || (data?.ok ? '已加入队列' : '发送失败')
+    void fetchMonitorStatus()
+  } catch {
+    testPushMsg.value = '请求失败'
+  }
+  setTimeout(() => {
+    testPushMsg.value = ''
+  }, 5000)
+}
+
+function saveStockPool(opts: { syncRemote?: boolean } = {}) {
   if (!import.meta.client) return
   try {
     localStorage.setItem('user_chan_etf_pool', JSON.stringify(stockPool.value))
   } catch (e) {
     console.warn('Failed to save chan ETF pool', e)
+  }
+  if (opts.syncRemote !== false) {
+    void pushPoolToBackend(stockPool.value)
   }
 }
 
@@ -213,37 +329,154 @@ function handleRemoveStock(sym: string, e: MouseEvent) {
   }
 }
 
-// 刷新实时股票快照
-async function refreshPoolQuotes() {
-  for (const s of stockPool.value) {
+function formatNowHms(): string {
+  const d = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function periodLabel(p: string): string {
+  return p === 'daily' ? '日线' : p === '30m' ? '30分钟' : '5分钟'
+}
+
+function markerSignature(marker: any): string {
+  if (!marker || !marker.type || !marker.date) return 'none'
+  return `${marker.type}:${marker.date}`
+}
+
+function notifySignalAppearance(sym: string, period: string, data: any) {
+  const key = `${sym}:${period}`
+  const nextSig = markerSignature(data?.latest_marker)
+  const prevSig = lastSeenMarkers.get(key)
+  lastSeenMarkers.set(key, nextSig)
+  if (!prevSig || prevSig === nextSig || nextSig === 'none') return
+
+  const marker = data.latest_marker
+  const detectedAt = formatNowHms()
+  const name = data.name || currentStock.value?.name || sym
+  const code = data.code || currentStock.value?.code || sym
+  signalAlert.value = {
+    symbol: sym,
+    name,
+    code,
+    period: periodLabel(period),
+    label: marker.label,
+    date: marker.date,
+    desc: marker.desc || '',
+    detectedAt,
+  }
+
+  if (
+    desktopNotifyEnabled.value &&
+    typeof window !== 'undefined' &&
+    'Notification' in window &&
+    Notification.permission === 'granted'
+  ) {
     try {
-      const resp = await fetch(`/api/strategy2/stock-quote?query=${s.symbol}`)
-      const res = await resp.json()
-      if (res.status === 'ok') {
-        s.name = res.name || s.name
-        s.last_price = res.last_price
-        s.change_pct = res.change_pct
-      }
+      new Notification(`${name} (${code}) ${periodLabel(period)}新信号【${marker.label}】`, {
+        body: `${marker.date} | ${marker.desc || ''}`,
+      })
+    } catch {
+      /* ignore notification failure */
+    }
+  }
+}
+
+function initRefreshSettings() {
+  if (!import.meta.client) return
+  try {
+    const savedSec = Number(localStorage.getItem(REFRESH_STORAGE_KEY))
+    if ([0, 15, 30, 60].includes(savedSec)) {
+      autoRefreshSec.value = savedSec
+    }
+    desktopNotifyEnabled.value =
+      localStorage.getItem(NOTIFY_STORAGE_KEY) === '1' &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+  } catch {
+    /* ignore */
+  }
+  countdownSec.value = autoRefreshSec.value
+}
+
+function setAutoRefreshSec(sec: number) {
+  autoRefreshSec.value = sec
+  countdownSec.value = sec
+  if (import.meta.client) {
+    try {
+      localStorage.setItem(REFRESH_STORAGE_KEY, String(sec))
     } catch {
       /* ignore */
     }
   }
 }
 
+async function toggleDesktopNotify() {
+  if (!import.meta.client || !('Notification' in window)) return
+  if (desktopNotifyEnabled.value) {
+    desktopNotifyEnabled.value = false
+    localStorage.setItem(NOTIFY_STORAGE_KEY, '0')
+    return
+  }
+  const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission()
+  if (perm === 'granted') {
+    desktopNotifyEnabled.value = true
+    localStorage.setItem(NOTIFY_STORAGE_KEY, '1')
+  }
+}
+
+// 刷新实时股票快照（并发请求自选池全部标的）
+async function refreshPoolQuotes() {
+  await Promise.allSettled(
+    stockPool.value.map(async (s) => {
+      try {
+        const resp = await fetch(`/api/strategy2/stock-quote?query=${s.symbol}`)
+        const res = await resp.json()
+        if (res.status === 'ok') {
+          s.name = res.name || s.name
+          s.last_price = res.last_price
+          s.change_pct = res.change_pct
+        }
+      } catch {
+        /* ignore */
+      }
+    }),
+  )
+}
+
 // 加载缠论图表数据
-async function loadChartData() {
-  loading.value = true
-  errorMsg.value = ''
+async function loadChartData(opts: { silent?: boolean; preserveZoom?: boolean } = {}) {
+  const silent = Boolean(opts.silent)
+  const preserveZoom = Boolean(opts.preserveZoom)
+  if (silent && refreshing.value) return
+
+  const reqSeq = ++chartRequestSeq
+  if (silent) {
+    refreshing.value = true
+  } else {
+    loading.value = true
+    errorMsg.value = ''
+  }
+
   try {
     const sym = currentSymbol.value
     const period = currentPeriod.value
     const resp = await fetch(`/api/strategy2/chan-analysis?symbol=${sym}&period=${period}`)
     const data = await resp.json()
+    // 忽略过期请求，防止快速切换标的后被旧返回覆盖
+    if (reqSeq !== chartRequestSeq || sym !== currentSymbol.value || period !== currentPeriod.value) {
+      return
+    }
     if (data.error) {
-      errorMsg.value = data.error
-      chartData.value = null
+      if (!silent) {
+        errorMsg.value = data.error
+        chartData.value = null
+      }
     } else {
+      errorMsg.value = ''
       chartData.value = data
+      lastUpdatedAt.value = formatNowHms()
+      notifySignalAppearance(sym, period, data)
       const found = stockPool.value.find((s) => s.symbol === sym)
       if (found) {
         if (data.name) found.name = data.name
@@ -251,13 +484,55 @@ async function loadChartData() {
         if (data.change_pct != null) found.change_pct = data.change_pct
       }
       nextTick(() => {
-        renderChart()
+        renderChart({ preserveZoom })
       })
     }
   } catch (e: any) {
-    errorMsg.value = `加载图表失败: ${e.message || e}`
+    if (!silent) {
+      errorMsg.value = `加载图表失败: ${e.message || e}`
+    }
   } finally {
-    loading.value = false
+    if (reqSeq === chartRequestSeq) {
+      loading.value = false
+      refreshing.value = false
+    }
+  }
+}
+
+async function manualRefresh() {
+  countdownSec.value = autoRefreshSec.value
+  await Promise.all([
+    loadChartData({ silent: Boolean(chartData.value), preserveZoom: true }),
+    refreshPoolQuotes(),
+    fetchMonitorStatus(),
+  ])
+}
+
+function startAutoRefreshTimer() {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer)
+  autoRefreshTimer = setInterval(() => {
+    if (autoRefreshSec.value <= 0) return
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    if (loading.value || refreshing.value) return
+    if (countdownSec.value > 1) {
+      countdownSec.value -= 1
+      return
+    }
+    countdownSec.value = autoRefreshSec.value
+    poolRefreshTick += 1
+    void loadChartData({ silent: true, preserveZoom: true })
+    if (poolRefreshTick % 4 === 0) {
+      void refreshPoolQuotes()
+      void fetchMonitorStatus()
+    }
+  }, 1000)
+}
+
+function handleVisibilityChange() {
+  if (typeof document === 'undefined' || document.visibilityState !== 'visible') return
+  if (autoRefreshSec.value > 0) {
+    countdownSec.value = autoRefreshSec.value
+    void loadChartData({ silent: true, preserveZoom: true })
   }
 }
 
@@ -414,8 +689,19 @@ function panRight() {
 }
 
 // 渲染 ECharts
-function renderChart() {
+function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (!chartEl.value || !chartData.value || !chartData.value.kline) return
+
+  let preservedStart: number | null = null
+  let preservedEnd: number | null = null
+  if (opts.preserveZoom && myChart) {
+    const prevOpt: any = myChart.getOption()
+    const prevDz = prevOpt?.dataZoom?.[0]
+    if (typeof prevDz?.start === 'number' && typeof prevDz?.end === 'number') {
+      preservedStart = prevDz.start
+      preservedEnd = prevDz.end
+    }
+  }
 
   if (!myChart) {
     myChart = echarts.init(chartEl.value)
@@ -827,6 +1113,8 @@ function renderChart() {
   // 视窗宽度默认展示最近 70 根真实 K 线 + 12 根未来空白（K线离右边 100-200PX，右侧留出充足空白空隙）
   const visibleCount = Math.min(totalPoints, 70 + RIGHT_OFFSET_COUNT)
   const defaultZoomStart = Math.max(0, 100 - (visibleCount / Math.max(totalPoints, 1)) * 100)
+  const zoomStart = preservedStart ?? defaultZoomStart
+  const zoomEnd = preservedEnd ?? 100
 
   const option: echarts.EChartsOption = {
     backgroundColor: 'transparent',
@@ -989,8 +1277,8 @@ function renderChart() {
       {
         type: 'inside',
         xAxisIndex: [0, 1, 2],
-        start: defaultZoomStart,
-        end: 100,
+        start: zoomStart,
+        end: zoomEnd,
       },
       {
         show: true,
@@ -1001,8 +1289,8 @@ function renderChart() {
         borderColor: '#374151',
         fillerColor: 'rgba(59, 130, 246, 0.2)',
         handleStyle: { color: '#3b82f6' },
-        start: defaultZoomStart,
-        end: 100,
+        start: zoomStart,
+        end: zoomEnd,
       },
     ],
     series: [
@@ -1127,6 +1415,7 @@ function renderChart() {
 function selectStock(sym: string) {
   if (currentSymbol.value === sym) return
   currentSymbol.value = sym
+  countdownSec.value = autoRefreshSec.value
   loadUserDrawings(sym)
   void loadChartData()
 }
@@ -1135,6 +1424,7 @@ function selectStock(sym: string) {
 function selectPeriod(p: 'daily' | '30m' | 'intraday') {
   if (currentPeriod.value === p) return
   currentPeriod.value = p
+  countdownSec.value = autoRefreshSec.value
   void loadChartData()
 }
 
@@ -1146,11 +1436,34 @@ function openExternalQuote(sym: string) {
 }
 
 // 生命周期
+watch(
+  () => route.query.symbol,
+  (nextVal) => {
+    const sym = typeof nextVal === 'string' ? nextVal.toLowerCase().trim() : ''
+    if (!sym || sym === currentSymbol.value) return
+    if (!stockPool.value.some((s) => s.symbol === sym)) {
+      stockPool.value.unshift({
+        symbol: sym,
+        code: sym.replace(/^[a-z]+/, ''),
+        name: sym,
+      })
+      saveStockPool()
+    }
+    selectStock(sym)
+  },
+)
+
 onMounted(() => {
   initStockPool()
+  initRefreshSettings()
   loadUserDrawings(currentSymbol.value)
   void loadChartData()
   void refreshPoolQuotes()
+  startAutoRefreshTimer()
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
 
   if (chartEl.value) {
     resizeObserver = new ResizeObserver(() => {
@@ -1161,6 +1474,13 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (autoRefreshTimer) {
+    clearInterval(autoRefreshTimer)
+    autoRefreshTimer = null
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
   resizeObserver?.disconnect()
   myChart?.dispose()
   myChart = null
@@ -1265,11 +1585,125 @@ onBeforeUnmount(() => {
           <span v-if="addError" class="text-xs text-ui-danger">{{ addError }}</span>
         </div>
 
-        <div class="flex items-center gap-2 text-xs text-ui-text-3">
-          <span>当前分析:</span>
-          <span class="font-bold text-ui-text text-sm">{{ currentStock.name }} ({{ currentStock.code }})</span>
+        <div class="flex flex-wrap items-center gap-2.5 text-xs text-ui-text-3">
+          <div class="flex items-center gap-1.5">
+            <span>当前分析:</span>
+            <span class="font-bold text-ui-text text-sm">{{ currentStock.name }} ({{ currentStock.code }})</span>
+          </div>
+
+          <div class="flex items-center gap-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1">
+            <span class="text-[11px]">自动刷新:</span>
+            <button
+              v-for="sec in [15, 30, 60, 0]"
+              :key="sec"
+              type="button"
+              class="rounded px-1.5 py-0.5 text-[11px] font-mono transition-colors"
+              :class="
+                autoRefreshSec === sec
+                  ? 'bg-accent text-white font-semibold'
+                  : 'text-ui-text-2 hover:text-ui-text'
+              "
+              :title="sec === 0 ? '关闭定时刷新' : `每 ${sec} 秒静默拉取最新K线与信号`"
+              @click="setAutoRefreshSec(sec)"
+            >
+              {{ sec === 0 ? '关' : `${sec}s` }}
+            </button>
+            <span
+              v-if="autoRefreshSec > 0"
+              class="ml-0.5 font-mono text-[11px] text-accent"
+              title="距离下次自动刷新倒计时"
+            >
+              {{ refreshing ? '同步中' : `${countdownSec}s` }}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            class="flex items-center gap-1 rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-[11px] font-medium text-ui-text-2 hover:border-accent hover:text-accent transition-colors disabled:opacity-50"
+            :disabled="loading || refreshing"
+            title="立即刷新当前K线、信号与持仓池报价"
+            @click="manualRefresh"
+          >
+            <span :class="{ 'animate-spin inline-block': refreshing }">↻</span>
+            <span>{{ refreshing ? '刷新中' : '刷新' }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="rounded-lg border px-2 py-1 text-[11px] transition-colors"
+            :class="
+              desktopNotifyEnabled
+                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                : 'border-ui-hairline bg-ui-surface-2 text-ui-text-3 hover:text-ui-text'
+            "
+            title="开启/关闭新买卖点信号桌面通知提醒"
+            @click="toggleDesktopNotify"
+          >
+            {{ desktopNotifyEnabled ? '🔔 提醒开' : '🔕 提醒' }}
+          </button>
+
+          <span v-if="lastUpdatedAt" class="font-mono text-[11px] text-ui-text-3">
+            更新 {{ lastUpdatedAt }}
+          </span>
+
+          <span
+            v-if="monitorStatus"
+            class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]"
+            :class="
+              monitorStatus.wechat_health?.session_invalid
+                ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                : monitorStatus.running && monitorStatus.wechat_enabled
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                : 'border-ui-hairline bg-ui-surface-2 text-ui-text-3'
+            "
+            :title="
+              monitorStatus.wechat_health?.session_invalid
+                ? '微信会话过期，请给微信机器人发一条消息以刷新会话后自动恢复推送'
+                : `后台监听关注持仓池(${monitorStatus.pool_size || 0}只) 30分钟+日线 缠论买卖点`
+            "
+          >
+            <span>{{
+              monitorStatus.wechat_health?.session_invalid
+                ? '⚠️ 微信待发声刷新'
+                : monitorStatus.running && monitorStatus.wechat_enabled
+                ? `📡 微信监听 30m+日K (${monitorStatus.pool_size || 0}只)`
+                : '📡 监听未开启微信'
+            }}</span>
+          </span>
+
+          <button
+            type="button"
+            class="rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-[11px] text-ui-text-2 hover:border-accent hover:text-accent transition-colors"
+            title="向微信发送一条当前标的的缠论测试推送"
+            @click="sendTestWechatSignal"
+          >
+            {{ testPushMsg || '测试微信' }}
+          </button>
         </div>
       </div>
+    </div>
+
+    <!-- 新信号触发提示横幅 -->
+    <div
+      v-if="signalAlert"
+      class="rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2.5 text-xs text-emerald-200 flex items-center justify-between gap-3"
+    >
+      <div class="flex items-center gap-2">
+        <span class="inline-flex h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
+        <span>
+          <strong class="text-emerald-300">新信号出现 [{{ signalAlert.detectedAt }}]:</strong>
+          {{ signalAlert.name }} ({{ signalAlert.code }}) {{ signalAlert.period }}出现
+          <strong class="text-white">【{{ signalAlert.label }}】</strong>({{ signalAlert.date }})
+          <span v-if="signalAlert.desc"> — {{ signalAlert.desc }}</span>
+        </span>
+      </div>
+      <button
+        type="button"
+        class="text-xs text-emerald-300 hover:text-white shrink-0"
+        @click="signalAlert = null"
+      >
+        知道了
+      </button>
     </div>
 
     <!-- 缠论形态诊断与目标位看板 -->

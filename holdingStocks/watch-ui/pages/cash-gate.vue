@@ -1,9 +1,14 @@
 <script setup lang="ts">
-import type { Strategy35Payload, Strategy36Payload } from '~/types/snapshot'
+import type { Strategy35Payload, Strategy36Payload, WatchAccount } from '~/types/snapshot'
+import { useWatchStore } from '~/stores/watch'
 
 useHead({ title: '多维空仓 · 持仓盯盘' })
 
 type CashGateTab = 'market' | 'tech'
+
+const store = useWatchStore()
+const fallbackAccount = ref<WatchAccount | null>(null)
+const accountForBanner = computed(() => store.snapshot?.account ?? fallbackAccount.value)
 
 const activeTab = ref<CashGateTab>('market')
 const loading = ref(false)
@@ -89,6 +94,14 @@ function switchTab(tab: CashGateTab) {
 
 onMounted(() => {
   refreshAll()
+  if (!store.snapshot?.account) {
+    fetch('/api/snapshot', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((snap) => {
+        if (snap?.account) fallbackAccount.value = snap.account
+      })
+      .catch(() => {})
+  }
 })
 </script>
 
@@ -168,6 +181,13 @@ onMounted(() => {
         />
       </div>
     </div>
+
+    <!-- 合并自持仓盯盘的多维空仓全局风控与仓位控制详情 -->
+    <CashGateAlertBanner
+      :account="accountForBanner"
+      :external-current="(marketPayload?.current as any) || null"
+      hide-link
+    />
 
     <!-- 顶部综合状态罗盘卡片 -->
     <div class="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-2">
