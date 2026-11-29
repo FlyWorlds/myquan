@@ -21,17 +21,30 @@ import pandas as pd
 import akshare as ak
 
 # 1. 获取基准指数数据
-def get_index_data(symbol='sh000852', name='中证1000'):
+def get_index_data(symbol='sh000852', name='中证1000', force_refresh=False):
     cache_file = f'data_cache/index_{symbol}_daily.parquet'
-    if os.path.exists(cache_file):
+    from datetime import datetime, timedelta
+    need_fetch = force_refresh or not os.path.exists(cache_file)
+    if not need_fetch:
         df = pd.read_parquet(cache_file)
-    else:
-        print(f"正在拉取 {name} ({symbol}) 历史日线数据...")
-        raw = ak.stock_zh_index_daily(symbol=symbol)
-        raw['date'] = pd.to_datetime(raw['date']).dt.strftime('%Y-%m-%d')
-        raw = raw.sort_values('date').reset_index(drop=True)
-        raw.to_parquet(cache_file)
-        df = raw
+        latest_date = str(df.iloc[-1]['date'])[:10]
+        yesterday_str = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+        if latest_date < yesterday_str:
+            need_fetch = True
+
+    if need_fetch:
+        try:
+            print(f"正在拉取 {name} ({symbol}) 最新历史日线数据...")
+            raw = ak.stock_zh_index_daily(symbol=symbol)
+            raw['date'] = pd.to_datetime(raw['date']).dt.strftime('%Y-%m-%d')
+            raw = raw.sort_values('date').reset_index(drop=True)
+            raw.to_parquet(cache_file)
+            df = raw
+        except Exception as e:
+            if os.path.exists(cache_file):
+                df = pd.read_parquet(cache_file)
+            else:
+                raise e
     return df
 
 # 2. 构建全市场横截面广度指标 (Market Breadth)

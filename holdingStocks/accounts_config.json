@@ -9,17 +9,11 @@
       "is_default": true,
       "initial_capital": 300000.0,
       "color": "blue",
-      "description": "系统默认主账户，长线核心底仓与稳健配置",
-      "mounted_strategies": [
-        "strategy1",
-        "strategy3",
-        "strategy17",
-        "strategy37",
-        "strategy38"
-      ],
+      "description": "系统默认主账户，ETF专项长线与波段配置",
+      "mounted_strategies": [],
       "risk_rules": {
         "max_position_pct": 0.25,
-        "stop_loss_pct": -0.08,
+        "stop_loss_pct": -0.05,
         "max_hold_days": 60,
         "cash_gate_sensitive": false
       },

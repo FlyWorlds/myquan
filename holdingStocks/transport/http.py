@@ -193,23 +193,13 @@ def build_watch_request_handler(
                     self._send_json({"error": "数据库暂不可用，请稍后重试"}, status=503)
                 return
             if path == "/api/trading-plans":
-                from trading_plans import list_plans
-                try:
-                    self._send_json({"items": list_plans()})
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=500)
+                self._send_json({"items": []})
                 return
             if path == "/api/project-todos":
-                from project_todos import list_todos
-                try:
-                    self._send_json({"items": list_todos()})
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=500)
+                self._send_json({"items": []})
                 return
             if path == '/api/strategy3/scan':
-                from strategy.strategies.strategy3.manual_scan import status
-                from strategy3_watch import build_strategy3_payload
-                self._send_json(dict(job=status(),payload=build_strategy3_payload()))
+                self._send_json({"error": "策略3已下线"}, status=404)
                 return
             if path == "/api/wechat/login":
                 self._wechat_login()
@@ -274,9 +264,32 @@ def build_watch_request_handler(
                         status=500,
                     )
                 return
+            if path == "/api/etf/list":
+                try:
+                    from etf_universe import fetch_etf_batch_quotes
+
+                    self._send_json(fetch_etf_batch_quotes())
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "etf list unavailable", "detail": str(exc)}, status=500)
+                return
+            if path == "/api/etf/momentum":
+                try:
+                    from etf_momentum import compute_rotation_analytics
+
+                    self._send_json(compute_rotation_analytics())
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "etf momentum unavailable", "detail": str(exc)}, status=500)
+                return
+            if path == "/api/etf/phased-buy/plans":
+                try:
+                    from etf_phased_buy import get_phased_buy_manager
+
+                    self._send_json(get_phased_buy_manager().get_all_plans())
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "phased buy plans unavailable", "detail": str(exc)}, status=500)
+                return
             if path.startswith("/api/sectors/"):
-                status, data = handle_sectors_api(self.path)
-                self._send_json(data, status=status)
+                self._send_json({"error": "板块轮动模块已下线"}, status=404)
                 return
             if path == "/api/strategy16b/select" and handle_strategy16b_api is not None:
                 status, data = handle_strategy16b_api(self.path)
@@ -290,13 +303,17 @@ def build_watch_request_handler(
                 except Exception:
                     self._send_json({"error": "上证指数读取失败"}, status=503)
                 return
-            if path == "/api/holdings/returns-calendar" or path.startswith("/api/strategy16b/groups") or path.startswith("/api/strategy16b/replay/"):
+            if path == "/api/holdings/returns-calendar":
+                # ETF 专项新阶段：收益日历清空
+                self._send_json([])
+                return
+            if path.startswith("/api/strategy16b/groups") or path.startswith("/api/strategy16b/replay/"):
                 try:
                     from selection_groups import backend, replay_status
                     if path.startswith("/api/strategy16b/replay/"):
                         data = replay_status(path.rsplit("/", 1)[-1])
                     else:
-                        endpoint = "returns-calendar" if path.startswith("/api/holdings/") else "selection-groups" + path[len("/api/strategy16b/groups"):]
+                        endpoint = "selection-groups" + path[len("/api/strategy16b/groups"):]
                         query = urlparse(self.path).query
                         data = backend(endpoint + ("?" + query if query else ""))
                     self._send_json(data)
@@ -511,8 +528,10 @@ def build_watch_request_handler(
             if path == "/api/accounts":
                 try:
                     from account_manager import list_accounts_summary, get_active_account_id
+                    # 持仓盯盘只保留单一账户
+                    accounts = list_accounts_summary()[:1]
                     self._send_json({
-                        "accounts": list_accounts_summary(),
+                        "accounts": accounts,
                         "active_account_id": get_active_account_id(),
                     })
                 except Exception as exc:
@@ -640,6 +659,30 @@ def build_watch_request_handler(
             self.send_error(404, "Not Found")
 
         def do_POST(self) -> None:  # noqa: N802
+            if self.path.split("?", 1)[0] == "/api/etf/phased-buy/plans":
+                try:
+                    from etf_phased_buy import get_phased_buy_manager
+                    length = int(self.headers.get('Content-Length', '0'))
+                    payload = json.loads(self.rfile.read(length)) if length > 0 else {}
+                    res = get_phased_buy_manager().create_or_update_plan(payload)
+                    self._send_json(res)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
+                return
+            if self.path.split("?", 1)[0] == "/api/etf/phased-buy/plans/toggle":
+                try:
+                    from etf_phased_buy import get_phased_buy_manager
+                    length = int(self.headers.get('Content-Length', '0'))
+                    payload = json.loads(self.rfile.read(length)) if length > 0 else {}
+                    plan_id = payload.get("plan_id")
+                    res = get_phased_buy_manager().toggle_status(plan_id)
+                    if res:
+                        self._send_json(res)
+                    else:
+                        self._send_json({"error": "plan not found"}, status=404)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
+                return
             watch_action = {'/api/self-watchlist/preview': 'preview', '/api/self-watchlist/confirm': 'confirm',
                             '/api/self-watchlist/remove': 'remove'}.get(self.path.split('?', 1)[0])
             if watch_action:
@@ -843,14 +886,7 @@ def build_watch_request_handler(
                     )
                 return
             if path == "/api/accounts":
-                try:
-                    from account_manager import create_account
-                    length = int(self.headers.get("Content-Length", "0"))
-                    payload = json.loads(self.rfile.read(length)) if length > 0 else {}
-                    res = create_account(payload)
-                    self._send_json(res)
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=400)
+                self._send_json({"error": "持仓盯盘只保留单一主账户，已禁用新建添加账户功能"}, status=403)
                 return
             if path == "/api/accounts/switch":
                 try:
@@ -889,6 +925,16 @@ def build_watch_request_handler(
 
         def do_DELETE(self) -> None:  # noqa: N802
             path = self.path.split("?", 1)[0]
+            if path.startswith("/api/etf/phased-buy/plans/"):
+                try:
+                    from etf_phased_buy import get_phased_buy_manager
+
+                    plan_id = path.replace("/api/etf/phased-buy/plans/", "").strip()
+                    ok = get_phased_buy_manager().delete_plan(plan_id)
+                    self._send_json({"ok": ok})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
+                return
             if path.startswith("/api/accounts/"):
                 aid = path.replace("/api/accounts/", "").strip()
                 try:

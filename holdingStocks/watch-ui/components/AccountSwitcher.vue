@@ -19,9 +19,10 @@ const {
   initActiveAccount,
 } = useAccounts()
 
-// 优先采用全局单例账户列表，避免被 WebSocket 快照覆盖
+// 持仓盯盘只保留单一账户，去掉新建添加功能
 const displayAccounts = computed(() => {
-  return globalAccounts.value.length ? globalAccounts.value : props.accounts || []
+  const all = globalAccounts.value.length ? globalAccounts.value : props.accounts || []
+  return all.slice(0, 1)
 })
 
 const currentActiveId = computed(() => {
@@ -125,22 +126,12 @@ function fmtMoneyWan(val?: number): string {
         <button
           type="button"
           class="px-1.5 py-1.5 text-ui-text-3 hover:text-accent border-l border-ui-hairline/40 transition opacity-80 group-hover:opacity-100"
-          title="账户设置与策略风控挂载"
+          title="账户设置"
           @click.stop="openEditModal(acc)"
         >
           ⚙️
         </button>
       </div>
-
-      <!-- 添加账户按钮 -->
-      <button
-        type="button"
-        class="inline-flex items-center gap-1 rounded-lg border border-dashed border-ui-hairline bg-ui-surface px-2.5 py-1.5 text-xs text-accent hover:border-accent hover:bg-accent/10 transition"
-        @click="openCreateModal"
-      >
-        <span>➕</span>
-        <span>添加账户</span>
-      </button>
     </div>
 
     <div class="hidden sm:flex items-center gap-2 text-[11px] text-ui-text-3">

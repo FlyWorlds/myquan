@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import uuid
 from datetime import datetime
@@ -15,24 +16,55 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent
 
 
+def mysql_bin(tool):
+    """Prefer mysql-client@8.4 when installed so mysql_native_password servers work."""
+    override = os.environ.get("MYSQL_CLIENT_BIN")
+    candidates = [
+        Path(override) / tool if override else None,
+        Path("/opt/homebrew/opt/mysql-client@8.4/bin") / tool,
+        Path("/usr/local/opt/mysql-client@8.4/bin") / tool,
+    ]
+    for candidate in candidates:
+        if candidate and candidate.is_file():
+            return str(candidate)
+    return shutil.which(tool) or tool
+
+
+def _expand_placeholders(value):
+    return re.sub(r"\$\{([A-Za-z0-9_]+)(?::([^}]*))?\}",
+                  lambda m: os.environ.get(m.group(1), m.group(2) or ""), value)
+
+
 def connection():
     props = {}
-    for line in (ROOT / "config/application-local.properties").read_text().splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            key, value = line.split("=", 1)
-            props[key.strip()] = value.strip()
-    env = dict(os.environ, MYSQL_PWD=props.get("spring.datasource.password", ""))
-    args = ["--protocol=TCP", "--host=" + os.environ.get("DB_HOST", "127.0.0.1"),
-            "--port=" + os.environ.get("DB_PORT", "3306"),
-            "--user=" + props.get("spring.datasource.username", "root")]
-    name = os.environ.get("DB_NAME", "myquan")
+    cfg = ROOT / "config/application-local.properties"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, value = line.split("=", 1)
+                props[key.strip()] = _expand_placeholders(value.strip())
+    host, port, name = "101.133.128.120", "3306", "quant"
+    url_match = re.match(r"jdbc:mysql://([^/:?#]+)(?::(\d+))?/([^?#]+)",
+                         props.get("spring.datasource.url", ""))
+    if url_match:
+        host = url_match.group(1)
+        if url_match.group(2):
+            port = url_match.group(2)
+        name = url_match.group(3)
+    host = os.environ.get("DB_HOST") or host
+    port = os.environ.get("DB_PORT") or port
+    name = os.environ.get("DB_NAME") or name
+    user = os.environ.get("DB_USERNAME") or props.get("spring.datasource.username", "root")
+    password = os.environ.get("DB_PASSWORD") or props.get("spring.datasource.password", "")
+    env = dict(os.environ, MYSQL_PWD=password)
+    args = ["--protocol=TCP", "--host=" + host, "--port=" + port, "--user=" + user]
     if not re.fullmatch(r"[a-zA-Z0-9_]+", name):
         raise ValueError("Invalid database name")
     return args, env, name
 
 
 def query(args, env, name, sql):
-    result = subprocess.run(["mysql", *args, "--batch", "--skip-column-names", "--raw", name,
+    result = subprocess.run([mysql_bin("mysql"), *args, "--batch", "--skip-column-names", "--raw", name,
                              "--execute=" + sql], env=env, capture_output=True, check=True)
     return result.stdout.decode()
 
@@ -43,7 +75,7 @@ def verify(args, env, name, dump):
     try:
         # mysqldump qualifies views with the source schema; redirect only that exact identifier.
         restored = dump.replace(f"`{name}`.".encode(), f"`{scratch}`.".encode())
-        subprocess.run(["mysql", *args, scratch], input=restored, env=env, capture_output=True, check=True)
+        subprocess.run([mysql_bin("mysql"), *args, scratch], input=restored, env=env, capture_output=True, check=True)
         values = query(args, env, scratch,
                        "SELECT JSON_OBJECT('revision',revision,'holdings',CAST(holdings AS JSON),"
                        "'trades',CAST(trades AS JSON),'ledger',CAST(ledger AS JSON)) "
@@ -83,7 +115,7 @@ def main():
     target = folder / "database.sql"
     with target.open("xb") as output:
         os.chmod(target, 0o600)
-        subprocess.run(["mysqldump", *args, "--single-transaction", "--no-tablespaces",
+        subprocess.run([mysql_bin("mysqldump"), *args, "--single-transaction", "--no-tablespaces",
                         "--skip-lock-tables", "--set-gtid-purged=OFF", "--column-statistics=0", name],
                        env=env, stdout=output, stderr=subprocess.PIPE, check=True)
     dump = target.read_bytes()

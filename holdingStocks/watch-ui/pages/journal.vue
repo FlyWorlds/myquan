@@ -1,20 +1,6 @@
 <script setup lang="ts">
 const route = useRoute()
-const currentTab = ref<'journal' | 'plan' | 'todos'>((route.query.tab === 'plan') ? 'plan' : (route.query.tab === 'todos') ? 'todos' : 'journal')
-watch(() => route.query.tab, (t) => {
-  if (t === 'plan') currentTab.value = 'plan'
-  else if (t === 'todos') currentTab.value = 'todos'
-  else if (t === 'journal') currentTab.value = 'journal'
-})
-useHead({
-  title: computed(() =>
-    currentTab.value === 'plan'
-      ? '交易计划 · 复盘手记'
-      : currentTab.value === 'todos'
-        ? '改造跟踪 · 复盘手记'
-        : '复盘笔记 · 持仓盯盘',
-  ),
-})
+useHead({ title: '复盘笔记 · 持仓盯盘' })
 type Entry = { liked?: boolean; likes?: number; id: string; title: string; date: string; content: string; images: string[]; comments: { id: string; text: string; date: string }[] }
 const fileInput = ref<HTMLInputElement | null>(null)
 const pendingDelete = ref<Entry | null>(null)
@@ -61,55 +47,13 @@ function closeEditor() { if (window.confirm('放弃本次尚未保存的修改�
   <header class="hero">
    <div>
      <span class="eyebrow">TRADING JOURNAL / 交易手记</span>
-     <h1>{{ currentTab === 'plan' ? '交易计划' : currentTab === 'todos' ? '改造跟踪' : '复盘笔记' }}<span class="hero-dot">.</span></h1>
-     <p>{{ currentTab === 'plan' ? '开盘前拟定计划，明确买点、止损与仓位，知行合一。' : currentTab === 'todos' ? '量化交易系统架构优化、性能加速与策略演进事项台账。' : '记录判断，回看交易，让经验慢慢成为自己的方法。' }}</p>
+     <h1>复盘笔记<span class="hero-dot">.</span></h1>
+     <p>记录判断，回看交易，让经验慢慢成为自己的方法。</p>
    </div>
-   <button v-if="currentTab === 'journal' && !editing" class="primary" @click="edit()">＋ 写复盘笔记</button>
+   <button v-if="!editing" class="primary" @click="edit()">＋ 写复盘笔记</button>
   </header>
 
-  <!-- 复盘、计划与改造跟踪 Tab 切换 -->
-  <nav class="journal-tab-nav" role="tablist">
-    <button
-      type="button"
-      role="tab"
-      class="tab-btn"
-      :class="{ active: currentTab === 'journal' }"
-      @click="currentTab = 'journal'"
-    >
-      📖 复盘笔记 ({{ items.length }})
-    </button>
-    <button
-      type="button"
-      role="tab"
-      class="tab-btn plan-tab-btn"
-      :class="{ active: currentTab === 'plan' }"
-      @click="currentTab = 'plan'"
-    >
-      📋 交易计划
-    </button>
-    <button
-      type="button"
-      role="tab"
-      class="tab-btn todo-tab-btn"
-      :class="{ active: currentTab === 'todos' }"
-      @click="currentTab = 'todos'"
-    >
-      🛠️ 改造跟踪
-    </button>
-  </nav>
-
-  <!-- 交易计划 Tab 内容 -->
-  <section v-if="currentTab === 'plan'" class="paper plan-section">
-    <TradingPlanManager />
-  </section>
-
-  <!-- 改造跟踪 Tab 内容 -->
-  <section v-else-if="currentTab === 'todos'" class="paper plan-section">
-    <ProjectTodoManager />
-  </section>
-
-  <!-- 复盘笔记 Tab 内容 -->
-  <section v-else>
+  <section>
   <p v-if="error" class="error" role="alert">{{ error }} <button v-if="!editing" @click="load">重试</button></p>
   <template v-if="!selected && !editing">
    <section class="toolbar">

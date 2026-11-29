@@ -38,6 +38,28 @@ export function isEtf(identifier?: string | null, name?: string | null): boolean
 }
 
 /**
+ * 判定标的是否为支持日内 T+0 回转交易的 ETF (跨境海外、大宗黄金商品、国债货币)
+ */
+export function isEtfT0(identifier?: string | null, name?: string | null): boolean {
+  if (!isEtf(identifier, name)) return false
+  const s = String(identifier || '').trim().toLowerCase()
+  const match = s.match(/\d{6}/)
+  if (match) {
+    const code = match[0]
+    if (
+      code.startsWith('513') ||
+      code.startsWith('518') ||
+      code.startsWith('15998') ||
+      code.startsWith('15993') ||
+      code.startsWith('511')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
  * 根据标的代码或名称获取价格显示的小数位数：ETF/LOF 为 3 位，其他为 fallback（默认 2 位）
  */
 export function priceDigits(identifier?: string | null, name?: string | null, fallback = 2): number {

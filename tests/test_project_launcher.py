@@ -466,6 +466,18 @@ class ProjectLauncherTests(unittest.TestCase):
             mocks["start_service"].assert_not_called()
             self.assertEqual(launcher.read_state(), records)
 
+    def test_database_target_reads_local_properties_and_env_overrides(self):
+        cfg = self.root / "backend/config"
+        cfg.mkdir(parents=True)
+        (cfg / "application-local.properties").write_text(
+            "spring.datasource.url=jdbc:mysql://${DB_HOST:101.133.128.120}:${DB_PORT:3306}/${DB_NAME:quant}?useSSL=false\n"
+        )
+        with patch.object(launcher, "ROOT", self.root), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(launcher.database_target(), ("101.133.128.120", 3306, "quant"))
+        with patch.object(launcher, "ROOT", self.root), \
+             patch.dict(os.environ, {"DB_HOST": "127.0.0.1", "DB_PORT": "3307", "DB_NAME": "myquan"}, clear=True):
+            self.assertEqual(launcher.database_target(), ("127.0.0.1", 3307, "myquan"))
+
 
 if __name__=="__main__":
     unittest.main()

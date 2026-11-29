@@ -286,17 +286,8 @@ from watch_buy_signal import (
 # 默认交易池唯一真源：watch_config.WATCHLIST
 FACTOR2_ID = "factor2"
 
-_STRATEGY_FACTORS_LABEL = (
-    "因子1买卖 + 因子4牛市持股"
-    if USE_FACTOR4
-    else ("援军选股池 + 因子29竞价强度 + 因子33攻击波 + 因子26多层止盈 + 10点前开盘价-1%止损 + 因子2回撤预警" if STRATEGY_ID == "strategy1"
-          else "因子27核心龙头池 + 因子26多层止盈 + 因子2回撤预警 + 因子22收盘动量")
-)
-_STRATEGY_SYNC_NOTE = (
-    "与 strategy3/strategy4 bindings / bull_regime 同源"
-    if USE_FACTOR4
-    else f"与 {STRATEGY_ID} bindings / pullback_wave_stop 同源"
-)
+_STRATEGY_FACTORS_LABEL = "ETF核心标的池 + 缠论2走势 + 阶段性建仓策略"
+_STRATEGY_SYNC_NOTE = "ETF 专项量化系统"
 
 
 def strategy_levels(
@@ -743,10 +734,8 @@ _FACTOR_ROLE_ZH: dict[str, str] = {
     "universe": "标的池",
 }
 
-# 盯盘首页 Tab：仅有实时面板/与当日行情相关的完整策略
-WATCH_LIVE_TAB_IDS = frozenset(
-    {"strategy1", "strategy2", "strategy3", "strategy17", "strategy37", "strategy38"}
-)
+# 盯盘首页 Tab：切换为 ETF 专项（仅保留策略二缠论2分析，下线个股战法 Tab）
+WATCH_LIVE_TAB_IDS = frozenset({"strategy2"})
 
 
 _REGISTRY_KIND_ZH = {
@@ -6213,8 +6202,8 @@ def _apply_portfolio_slots(
         for _rank, _dist, code, r in candidates:
             if _row_hit_buy(r):
                 _mark_slot_buy_skip(r, "NOON_BUY_PROHIBITED", "午后13:00后严禁新开仓追高")
-    elif phase_now == "continuous" and free > 0 and buys_left > 0 and not _CONDITION_BUY_ACTIVE:
-        # 入槽：只吃「已触买」。先平再买；第一梯队现价、其后新触发买点
+    elif phase_now == "continuous" and free > 0 and buys_left > 0 and not _CONDITION_BUY_ACTIVE and False:
+        # 自动买入先暂停，后面改为根据策略阶段性买入
         hit_queue = [
             (rank, dist, code, r)
             for rank, dist, code, r in candidates
@@ -13989,7 +13978,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
         sina_interval=1.0,
     )
     _watch_feed = feed
-    _CONDITION_BUY_ACTIVE = str(STRATEGY_ID) in {"strategy1", "strategy16"}
+    # 自动买入先暂停，后续改为根据策略阶段性买入
+    _CONDITION_BUY_ACTIVE = False
     _CONDITION_VERIFIED_IDS.clear()
     cached_orders = ((_HOLDINGS_CACHE.get("data") or {}).get("condition_buy_orders") or {}).get("orders") or {}
     for o_item in cached_orders.values():
@@ -14181,19 +14171,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 print(f"[{_now()}] 时钟心跳失败: {e}")
 
     def sectors_live_loop() -> None:
-        while not stop.is_set() and not _WATCH_FRONT_READY.is_set():
-            if stop.wait(0.25):
-                return
-        if stop.is_set():
-            return
-        print(f"[{_now()}] 板块轮动：盯盘已就绪，开始后台加载")
-        while not stop.is_set():
-            try:
-                publish_sectors_live_patch()
-            except Exception as e:  # noqa: BLE001
-                print(f"[{_now()}] 板块实时刷新失败: {e}")
-            if stop.wait(5.0):
-                break
+        # 板块轮动已下线
+        return
 
     def loop() -> None:
         last = 0.0
@@ -14449,7 +14428,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
     if _CONDITION_BUY_ACTIVE:
         threading.Thread(target=holding_peak_history_loop, name="holding-peak-history", daemon=True).start()
     heartbeat_worker.start()
-    sectors_worker.start()
+    # sectors_worker.start() # 板块轮动已下线
     indices_worker.start()
     if _CONDITION_BUY_ACTIVE:
         threading.Thread(target=_DATABASE_QUOTES_CLIENT.run, name="quote-database-writer", daemon=True).start()

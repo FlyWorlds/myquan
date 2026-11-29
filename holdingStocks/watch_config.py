@@ -56,14 +56,14 @@ from strategy.watch_universe import (
     ziyang_codes,
 )
 
-# 默认定盘：策略一·援军战法（因子26执行；因子22研究项默认关闭）
-STRATEGY_ID = "strategy1"
-FACTOR_ID = "factor26"
+# 默认定盘：ETF专项量化系统（缠论2走势分析 + 阶段性建仓策略）
+STRATEGY_ID = "etf_strategy"
+FACTOR_ID = "chan_factor"
 FACTOR2_ID = "factor2"
 FACTOR22_ID = "factor22"
 FACTOR29_ID = "factor29"
 FACTOR4_ID = "factor4"
-STRATEGY_NAME = "策略一·援军战法"
+STRATEGY_NAME = "ETF专项量化 · 阶段性策略"
 # 策略三（旧号策略七）才叠因子4；默认核心龙头关闭
 USE_FACTOR4 = False
 

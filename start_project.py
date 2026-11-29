@@ -30,11 +30,44 @@ class LaunchError(RuntimeError):
 
 
 def port_open(host, port):
+    timeout = .4 if host in (HOST, "localhost", "::1") else 2.0
     try:
-        with socket.create_connection((host, port), timeout=.4):
+        with socket.create_connection((host, port), timeout=timeout):
             return True
     except OSError:
         return False
+
+
+def _expand_spring_placeholders(value):
+    return re.sub(r"\$\{([A-Za-z0-9_]+)(?::([^}]*))?\}",
+                  lambda m: os.environ.get(m.group(1), m.group(2) or ""), value)
+
+
+def database_target():
+    """Resolve effective MySQL (host, port, name) from env overrides and backend/config/application-local.properties."""
+    host, port, name = "101.133.128.120", 3306, "quant"
+    local_cfg = ROOT / "backend/config/application-local.properties"
+    if local_cfg.is_file():
+        for line in local_cfg.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = (part.strip() for part in stripped.split("=", 1))
+            if key == "spring.datasource.url":
+                expanded = _expand_spring_placeholders(val)
+                match = re.match(r"jdbc:mysql://([^/:?#]+)(?::(\d+))?/([^?#]+)", expanded)
+                if match:
+                    host = match.group(1)
+                    if match.group(2):
+                        port = int(match.group(2))
+                    name = match.group(3)
+                break
+    host = os.environ.get("DB_HOST") or host
+    port_raw = os.environ.get("DB_PORT")
+    if port_raw is not None:
+        port = int(port_raw)
+    name = os.environ.get("DB_NAME") or name
+    return host, port, name
 
 
 def get_json(url):
@@ -205,8 +238,7 @@ def prepare_frontend(dev):
 
 
 def ensure_mysql():
-    host = os.environ.get("DB_HOST", HOST)
-    port = int(os.environ.get("DB_PORT", "3306"))
+    host, port, _ = database_target()
     if not 1 <= port <= 65535:
         raise LaunchError("DB_PORT 必须在1～65535。")
     if port_open(host, port):
@@ -249,7 +281,8 @@ def backend_ready(port):
     if not isinstance(status, dict) or status.get("application") != "myquan-backend" or status.get("status") != "UP":
         return False
     database = status.get("database")
-    if not isinstance(database, dict) or database.get("name") != os.environ.get("DB_NAME", "myquan"):
+    _, _, db_name = database_target()
+    if not isinstance(database, dict) or database.get("name") != db_name:
         return False
     health = get_json(base + "/actuator/health")
     return isinstance(health, dict) and health.get("status") == "UP"
@@ -486,8 +519,7 @@ def replace_service(opts):
     dev = opts.ui_dev or (not getattr(opts, "ui_static", False) and same_process(state.get("frontend", {})))
     try:
         if name == "java":
-            db_host = os.environ.get("DB_HOST", HOST)
-            db_port = int(os.environ.get("DB_PORT", "3306"))
+            db_host, db_port, _ = database_target()
             if not 1 <= db_port <= 65535 or not port_open(db_host, db_port):
                 raise LaunchError("MySQL依赖未就绪，请先一键启动；单独替换Java不启动或重启数据库。")
             command, env = java_command()
@@ -600,8 +632,8 @@ def status(opts):
             ready = False
         owned = same_process(state.get(name, {}))
         print(f"{name} :{port} {'就绪' if ready else '未就绪/未运行'} {'[启动器管理]' if owned else '[未接管]'}")
-    host, port = os.environ.get("DB_HOST", HOST), int(os.environ.get("DB_PORT", "3306"))
-    print(f"MySQL {host}:{port} {'端口可连接' if port_open(host, port) else '不可连接'}")
+    host, port, db_name = database_target()
+    print(f"MySQL {host}:{port}/{db_name} {'端口可连接' if port_open(host, port) else '不可连接'}")
     print(f"日常页面 http://{HOST}:{opts.port}/；开发页面仅 --ui-dev 时为 :{opts.ui_port}")
     return 0
 

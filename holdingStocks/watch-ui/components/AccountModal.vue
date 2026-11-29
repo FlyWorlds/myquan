@@ -14,25 +14,20 @@ const emit = defineEmits<{
 }>()
 
 const availableStrategies = [
-  { id: 'strategy38', name: '策略38 · 地量起爆多维选股', defaultType: 'short_term' },
-  { id: 'strategy1', name: '策略1 · 核心龙头与强趋势', defaultType: 'short_term' },
-  { id: 'strategy3', name: '策略3 · 鲍鱼捞饭反转信号', defaultType: 'short_term' },
-  { id: 'strategy17', name: '策略17 · 破位反包企稳买点', defaultType: 'short_term' },
-  { id: 'strategy13a', name: '因子13A · 核心质地长线配置', defaultType: 'long_term' },
-  { id: 'strategy8', name: '策略8 · 行业双动量波段轮动', defaultType: 'long_term' },
+  { id: 'strategy_etf', name: 'ETF专项轮动策略', defaultType: 'short_term' },
 ]
 
 const form = reactive({
   name: '',
   type: 'short_term' as 'long_term' | 'short_term',
-  initial_capital: 200000,
+  initial_capital: 300000,
   description: '',
-  mounted_strategies: ['strategy38'] as string[],
+  mounted_strategies: [] as string[],
   risk_rules: {
-    max_position_pct: 0.20,
-    stop_loss_pct: -0.04,
-    max_hold_days: 5,
-    cash_gate_sensitive: true,
+    max_position_pct: 0.25,
+    stop_loss_pct: -0.05,
+    max_hold_days: 10,
+    cash_gate_sensitive: false,
   },
 })
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { HoldingRow } from '~/types/snapshot'
-import { fmtBuyDistance, fmtNum, fmtSignedPct, fmtSignalClock, fmtSignedMoney, priceDigits } from '~/utils/format'
+import { fmtBuyDistance, fmtNum, fmtSignedPct, fmtSignalClock, fmtSignedMoney, priceDigits, isEtf, isEtfT0 } from '~/utils/format'
 import { baiduStockUrl } from '~/utils/stockLink'
 import { resolveSignalVisual } from '~/composables/useSignalVisual'
 import { fmtPositionPct, positionPctOf } from '~/utils/position'
@@ -137,6 +137,14 @@ const cardClass = computed(() => {
               </StockNameHover>
               <a :href="baiduStockUrl(row.代码, row.名称)" target="_blank" rel="noopener" class="sensitive font-mono text-xs font-normal tabular-nums text-ui-text-2 hover:text-accent">{{ row.代码 }}</a>
               <span class="text-[10px] font-normal text-ui-text-3">{{ row.市场 }}</span>
+              <span
+                v-if="isEtf(row.代码, row.名称)"
+                class="rounded px-1.5 py-0.2 text-[9px] font-bold tracking-tight inline-block"
+                :class="isEtfT0(row.代码, row.名称) ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/40' : 'bg-blue-500/15 text-blue-300 border border-blue-500/30'"
+                :title="isEtfT0(row.代码, row.名称) ? '日内 T+0 回转交易标的' : '标准 T+1 标的'"
+              >
+                {{ isEtfT0(row.代码, row.名称) ? 'T+0' : 'T+1' }}
+              </span>
             </h2>
             <div class="flex flex-wrap items-center gap-1.5">
               <SignalTooltip :text="buyTooltip">
@@ -174,7 +182,7 @@ const cardClass = computed(() => {
       <p v-if="row.error" class="mt-3 text-sm text-up">{{ row.error }}</p>
       <template v-else>
         <dl v-if="!dense" class="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-          <div><dt class="text-ui-text-3">{{ slotTrace ? '卖出数量' : '持仓数量' }}</dt><dd class="sensitive mt-1 font-semibold tabular-nums">{{ slotTrace ? (row.卖出数量 ?? cyclePnl?.soldQty ?? '—') : (row.持仓 ?? 0) }} 股</dd></div>
+          <div><dt class="text-ui-text-3">{{ slotTrace ? '卖出数量' : '持仓数量' }}</dt><dd class="sensitive mt-1 font-semibold tabular-nums">{{ slotTrace ? (row.卖出数量 ?? cyclePnl?.soldQty ?? '—') : (row.持仓 ?? 0) }} {{ isEtf(row.代码, row.名称) ? '份' : '股' }}</dd></div>
           <div><dt class="text-ui-text-3">{{ slotTrace ? '平仓价' : '买入成本' }}</dt><dd class="sensitive mt-1 font-semibold tabular-nums">{{ fmtNum(slotTrace ? row.成交价 : row.成本, pdg) }}</dd></div>
           <div title="当日行情开盘价"><dt class="text-ui-text-3">今开</dt><dd class="sensitive mt-1 font-semibold tabular-nums">{{ fmtNum(row.开盘, pdg) }}</dd></div>
           <div :title="hwmTitle"><dt class="text-ui-text-3">峰值</dt><dd class="sensitive mt-1 font-semibold tabular-nums">{{ fmtNum(row.持仓最高 ?? row.峰值, pdg) }}</dd></div>

@@ -26,15 +26,21 @@ interface DrawingItem {
 }
 
 const DEFAULT_STOCKS: StockItem[] = [
-  { symbol: 'sh600330', code: '600330', name: '天通股份' },
-  { symbol: 'sz002636', code: '002636', name: '金安国纪' },
-  { symbol: 'sz002298', code: '002298', name: '中电鑫龙' },
-  { symbol: 'sz002993', code: '002993', name: '奥海科技' },
-  { symbol: 'sh588170', code: '588170', name: '科创半导体ETF' },
+  { symbol: 'sh510300', code: '510300', name: '沪深300ETF' },
+  { symbol: 'sh510500', code: '510500', name: '中证500ETF' },
+  { symbol: 'sz159915', code: '159915', name: '创业板ETF' },
+  { symbol: 'sh588000', code: '588000', name: '科创50ETF' },
+  { symbol: 'sh512480', code: '512480', name: '半导体ETF' },
+  { symbol: 'sh512880', code: '512880', name: '证券ETF' },
+  { symbol: 'sh512010', code: '512010', name: '医药ETF' },
+  { symbol: 'sh518880', code: '518880', name: '黄金ETF' },
+  { symbol: 'sh513130', code: '513130', name: '恒生科技ETF' },
+  { symbol: 'sh513100', code: '513100', name: '纳指ETF' },
 ]
 
+const route = useRoute()
 const stockPool = ref<StockItem[]>([])
-const currentSymbol = ref<string>('sh600330')
+const currentSymbol = ref<string>('sh510300')
 const currentPeriod = ref<'daily' | '30m' | 'intraday'>('daily')
 
 // 调色盘与画图工具状态
@@ -83,33 +89,50 @@ const currentStock = computed(() => {
 // 标的价格显示精度：ETF 基金自动保留 3 位小数，普通股票保留 2 位小数
 const pricePrecision = computed(() => priceDigits(currentSymbol.value, currentStock.value?.name))
 
-// 初始化与持久化股票池
+// 初始化与持久化 ETF 池
 function initStockPool() {
   if (!import.meta.client) return
   try {
-    const raw = localStorage.getItem('user_chan_stock_pool')
+    const raw = localStorage.getItem('user_chan_etf_pool')
     if (raw) {
       const parsed = JSON.parse(raw)
       if (Array.isArray(parsed) && parsed.length > 0) {
         stockPool.value = parsed
         currentSymbol.value = stockPool.value[0].symbol
-        return
       }
     }
   } catch (e) {
-    console.warn('Failed to load chan stock pool from localStorage', e)
+    console.warn('Failed to load chan ETF pool from localStorage', e)
   }
-  stockPool.value = [...DEFAULT_STOCKS]
-  currentSymbol.value = stockPool.value[0].symbol
-  saveStockPool()
+  if (!stockPool.value.length) {
+    stockPool.value = [...DEFAULT_STOCKS]
+    currentSymbol.value = stockPool.value[0].symbol
+    saveStockPool()
+  }
+
+  // 若路由指定了标的参数，优先切换
+  if (route.query.symbol) {
+    const sym = String(route.query.symbol).toLowerCase().trim()
+    if (sym) {
+      if (!stockPool.value.some((s) => s.symbol === sym)) {
+        stockPool.value.unshift({
+          symbol: sym,
+          code: sym.replace(/^[a-z]+/, ''),
+          name: sym,
+        })
+        saveStockPool()
+      }
+      currentSymbol.value = sym
+    }
+  }
 }
 
 function saveStockPool() {
   if (!import.meta.client) return
   try {
-    localStorage.setItem('user_chan_stock_pool', JSON.stringify(stockPool.value))
+    localStorage.setItem('user_chan_etf_pool', JSON.stringify(stockPool.value))
   } catch (e) {
-    console.warn('Failed to save chan stock pool', e)
+    console.warn('Failed to save chan ETF pool', e)
   }
 }
 
@@ -238,9 +261,9 @@ async function loadChartData() {
   }
 }
 
-// 核心设置：右侧预留 60 根 K 线的未来空白空隙（在视窗中形成 180px~240px 的充足留白），使 K 线整体向左平移 100px+
+// 核心设置：右侧预留 12 根 K 线的未来空白空隙（在标准视窗中形成 130px~180px 的充足留白，精确满足 100-200PX 需求）
 // 并且支持划线在该空隙自由滑动/落点，所有横线价格标签均落在此空隙，彻底杜绝遮挡 K 线
-const RIGHT_OFFSET_COUNT = 60
+const RIGHT_OFFSET_COUNT = 12
 
 const extendedDates = computed(() => {
   const klines = chartData.value?.kline || []
@@ -307,8 +330,8 @@ function scrollToLatestKeepSpan() {
 function resetZoom() {
   if (!myChart || !chartData.value?.kline?.length) return
   const total = chartData.value.kline.length + RIGHT_OFFSET_COUNT
-  // 视窗宽度默认展示最近 65 根真实 K 线 + 60 根空白留白（右侧留白宽度达 200px 左右）
-  const visibleCount = 65 + RIGHT_OFFSET_COUNT
+  // 视窗宽度默认展示最近 70 根真实 K 线 + 12 根空白留白（右侧留白宽度约 130px~180px）
+  const visibleCount = Math.min(total, 70 + RIGHT_OFFSET_COUNT)
   const startPct = Math.max(0, 100 - (visibleCount / total) * 100)
   applyZoom(startPct, 100)
 }
@@ -403,12 +426,13 @@ function renderChart() {
       const pointInPixel = [params.offsetX, params.offsetY]
       if (myChart.containPixel({ gridIndex: 0 }, pointInPixel)) {
         const pointInGrid = myChart.convertFromPixel({ gridIndex: 0 }, pointInPixel)
-        const dateIndex = Math.round(pointInGrid[0])
-        const price = Number(pointInGrid[1].toFixed(pricePrecision.value))
+        const rawIndex = Math.round(pointInGrid[0])
         const allDates = extendedDates.value
+        const dateIndex = Math.max(0, Math.min(rawIndex, allDates.length - 1))
+        const price = Number(pointInGrid[1].toFixed(pricePrecision.value))
 
         // 确保点击在扩展的全部有效范围中（包含真实 K 线及右侧向左平移留出的空白空隙）
-        if (dateIndex >= 0 && dateIndex < allDates.length) {
+        if (allDates.length > 0) {
           const targetDate = allDates[dateIndex]
           const tool = activeTool.value
 
@@ -800,8 +824,9 @@ function renderChart() {
   const allMarkPoints = [...chanMarkPoints, ...userMarkPoints]
 
   const totalPoints = allDates.length
-  // 视窗宽度默认展示最近 65 根真实 K 线 + 60 根未来空白（K线整体向左平移 100px+，右侧空隙达 200px 左右）
-  const defaultZoomStart = Math.max(0, 100 - (125 / Math.max(totalPoints, 1)) * 100)
+  // 视窗宽度默认展示最近 70 根真实 K 线 + 12 根未来空白（K线离右边 100-200PX，右侧留出充足空白空隙）
+  const visibleCount = Math.min(totalPoints, 70 + RIGHT_OFFSET_COUNT)
+  const defaultZoomStart = Math.max(0, 100 - (visibleCount / Math.max(totalPoints, 1)) * 100)
 
   const option: echarts.EChartsOption = {
     backgroundColor: 'transparent',
@@ -909,8 +934,6 @@ function renderChart() {
             return val.length > 10 ? val.substring(5) : val
           },
         },
-        min: 'dataMin',
-        max: 'dataMax',
       },
       {
         type: 'category',
@@ -921,8 +944,6 @@ function renderChart() {
         axisLine: { lineStyle: { color: '#4b5563' } },
         axisLabel: { show: false },
         splitLine: { show: false },
-        min: 'dataMin',
-        max: 'dataMax',
       },
       {
         type: 'category',
@@ -933,8 +954,6 @@ function renderChart() {
         axisLine: { lineStyle: { color: '#4b5563' } },
         axisLabel: { show: false },
         splitLine: { show: false },
-        min: 'dataMin',
-        max: 'dataMax',
       },
     ],
     yAxis: [
@@ -1208,21 +1227,21 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
-          <!-- 添加股票入口 -->
+          <!-- 添加ETF入口 -->
           <div v-if="!showAddInput">
             <button
               type="button"
               class="flex items-center gap-1 rounded-lg border border-dashed border-ui-hairline px-2.5 py-1.5 text-xs text-ui-text-3 hover:border-accent hover:text-accent transition-all"
               @click="showAddInput = true"
             >
-              <span>+ 添加股票</span>
+              <span>+ 添加ETF</span>
             </button>
           </div>
           <div v-else class="flex items-center gap-1.5">
             <input
               v-model="addQuery"
               type="text"
-              placeholder="股票代码或名称 如 600519"
+              placeholder="ETF代码或名称 如 510300"
               class="w-44 rounded-md border border-accent bg-ui-surface-2 px-2 py-1 text-xs text-ui-text outline-none focus:ring-1 focus:ring-accent"
               @keydown.enter="handleAddStock"
               @keydown.esc="showAddInput = false"

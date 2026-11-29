@@ -53,7 +53,12 @@ function shift(n: number) { if (mode.value === 'month') year.value += n; else { 
     <ClientOnly><MonthlyReturnsChart :year="year" :month="month" :rows="rows" /></ClientOnly>
     <p v-if="error" class="text-ui-danger">{{ error }}</p>
     <p class="text-xl">{{ mode === 'day' ? '本月' : '年度' }}累计：{{ fmt(percent ? total.rate : total.amount) }}<span v-if="percent && total.partial" class="ml-2 text-sm text-ui-muted">（部分记录）</span></p>
-    <div v-if="!chart" class="grid gap-1" :style="{ gridTemplateColumns: `repeat(${mode === 'day' ? 7 : 4}, minmax(0,1fr))` }">
+    <div v-if="!rows.length && !loading" class="card p-12 text-center text-sm text-ui-text-3">
+      <span class="text-3xl block mb-2">📅</span>
+      <p class="font-medium text-ui-text">收益日历已清空（ETF专项新阶段）</p>
+      <p class="mt-1 text-xs text-ui-text-3">当前分支已切换为 ETF 专项项目，新交易与净值更新后将自动在此生成收益日历卡片。</p>
+    </div>
+    <div v-else-if="!chart" class="grid gap-1" :style="{ gridTemplateColumns: `repeat(${mode === 'day' ? 7 : 4}, minmax(0,1fr))` }">
       <template v-if="mode === 'day'"><div v-for="d in ['日','一','二','三','四','五','六']" :key="d" class="text-center py-2">{{ d }}</div></template>
       <div v-for="(cell, i) in cells" :key="i" class="min-h-24 p-2 text-center rounded" :style="{ background: value(cell) == null || value(cell) === 0 ? 'transparent' : value(cell) > 0 ? '#f46b60' : '#6c8cdb', color: value(cell) ? 'white' : '' }">
         <div>{{ cell.label }}</div><div v-if="cell.label" class="mt-3 text-xs sm:text-base">{{ fmt(value(cell)) }}<span v-if="percent && cell.partial" class="block text-xs">部分记录</span></div>

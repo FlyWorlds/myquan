@@ -14,11 +14,17 @@ def run_factor29_audit():
     
     # 1. 从 MySQL paper_trade_history 抽取所有真实触发记录
     import subprocess
+    from pathlib import Path
+    backend_dir = Path(__file__).resolve().parents[1] / "backend"
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
+    import backup_database
+    conn_args, conn_env, db_name = backup_database.connection()
     cmd = [
-        "/opt/homebrew/bin/mysql", "-u", "root", "-pqweqwe123", "myquan", "-e",
+        backup_database.mysql_bin("mysql"), *conn_args, db_name, "-e",
         "SELECT sequence_no, code, side, executed_at, payload FROM paper_trade_history WHERE payload LIKE '%factor29%';"
     ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, env=conn_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     
     lines = res.stdout.strip().split('\n')
     trades = []
