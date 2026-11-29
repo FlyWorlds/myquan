@@ -58,30 +58,19 @@ DEFAULT_BACKTEST_PARAMS: dict[str, Any] = {
 def _get_benchmark_data(bench_code: str = "000852", start_date: str = "2025-01-01", end_date: str = "") -> pd.DataFrame:
     """获取基准指数（如中证1000 sh000852 / 中证全指 sh000985 / 沪深300 sh000300）日线行情。"""
     code = f"sh{bench_code}" if not bench_code.startswith(("sh", "sz")) else bench_code
-    import urllib.request
     try:
-        url = f"http://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},day,,,400,qfq"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode())
-            day_data = data.get("data", {}).get(code, {}).get("day", [])
-            rows = []
-            for d in day_data:
-                rows.append({
-                    "date": str(d[0])[:10],
-                    "open": float(d[1]),
-                    "close": float(d[2]),
-                    "high": float(d[3]),
-                    "low": float(d[4]),
-                    "volume": float(d[5]),
-                })
-            if rows:
-                df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-                if start_date:
-                    df = df[df["date"] >= start_date]
-                if end_date:
-                    df = df[df["date"] <= end_date]
-                return df.reset_index(drop=True)
+        from holdingStocks.market_http import fetch_kline_rows
+    except ImportError:
+        from market_http import fetch_kline_rows
+    try:
+        rows = fetch_kline_rows(code, "daily", count=400, start_date=start_date)
+        if rows:
+            df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+            if start_date:
+                df = df[df["date"] >= start_date]
+            if end_date:
+                df = df[df["date"] <= end_date]
+            return df[["date", "open", "close", "high", "low", "volume"]].reset_index(drop=True)
     except Exception as e:
         print(f"[BACKTEST3] 获取基准行情失败: {e}")
 

@@ -373,6 +373,24 @@ def build_watch_request_handler(
                     self._send_json({"error": "strategy2 payload unavailable", "detail": str(exc)}, status=500)
                 return
 
+            if path == "/api/national-team/etf-holdings":
+                try:
+                    from national_team_etf import get_national_team_etf_payload
+
+                    force = parse_qs(urlparse(self.path).query).get("refresh") == ["1"]
+                    self._send_json(get_national_team_etf_payload(force_refresh=force))
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "national team etf payload unavailable", "detail": str(exc)}, status=500)
+                return
+
+            if path == "/api/market-sources/health":
+                try:
+                    from holdingStocks.market_http import get_host_health
+                except ImportError:
+                    from market_http import get_host_health
+                self._send_json(get_host_health())
+                return
+
             if path == "/api/strategy2/scan":
                 try:
                     from strategy2_watch import MANAGER

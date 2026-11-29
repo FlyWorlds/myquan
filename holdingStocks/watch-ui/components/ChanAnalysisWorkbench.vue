@@ -539,6 +539,9 @@ function handleVisibilityChange() {
 // 核心设置：右侧预留 12 根 K 线的未来空白空隙（在标准视窗中形成 130px~180px 的充足留白，精确满足 100-200PX 需求）
 // 并且支持划线在该空隙自由滑动/落点，所有横线价格标签均落在此空隙，彻底杜绝遮挡 K 线
 const RIGHT_OFFSET_COUNT = 12
+// 限制最大放大比例：视窗最少保留 60 根K线刻度，避免滚轮/按键放大成过宽巨型K线
+const MIN_VISIBLE_BARS = 60
+const MAX_CANDLE_WIDTH = 16
 
 const extendedDates = computed(() => {
   const klines = chartData.value?.kline || []
@@ -576,14 +579,39 @@ function handleClearDrawings() {
 }
 
 // 核心缩放与平移控制工具库
+function getMinZoomSpanPct(): number {
+  const total = extendedDates.value.length
+  if (total <= 1) return 100
+  const minBars = Math.min(total, MIN_VISIBLE_BARS)
+  return Math.min(100, (minBars / total) * 100)
+}
+
+function clampZoomWindow(start: number, end: number): [number, number] {
+  const minSpan = getMinZoomSpanPct()
+  const span = Math.min(100, Math.max(minSpan, end - start))
+  const center = (start + end) / 2
+  let newStart = center - span / 2
+  let newEnd = center + span / 2
+  if (newStart < 0) {
+    newEnd = Math.min(100, newEnd - newStart)
+    newStart = 0
+  }
+  if (newEnd > 100) {
+    newStart = Math.max(0, newStart - (newEnd - 100))
+    newEnd = 100
+  }
+  return [newStart, newEnd]
+}
+
 function applyZoom(start: number, end: number) {
   if (!myChart) return
-  for (let i = 0; i <= 2; i++) {
+  const [safeStart, safeEnd] = clampZoomWindow(start, end)
+  for (let i = 0; i <= 1; i++) {
     myChart.dispatchAction({
       type: 'dataZoom',
       dataZoomIndex: i,
-      start,
-      end,
+      start: safeStart,
+      end: safeEnd,
     })
   }
 }
@@ -595,7 +623,7 @@ function scrollToLatestKeepSpan() {
   const dz = opt?.dataZoom?.[0]
   const start = dz?.start ?? 60
   const end = dz?.end ?? 100
-  const span = Math.max(2, end - start)
+  const span = Math.max(getMinZoomSpanPct(), end - start)
   const newEnd = 100
   const newStart = Math.max(0, 100 - span)
   applyZoom(newStart, newEnd)
@@ -616,7 +644,7 @@ function scrollToLatest() {
   scrollToLatestKeepSpan()
 }
 
-// 3. 放大K线（视野缩小 25%）
+// 3. 放大K线（视野缩小 25%，但不得超过最大放大限制）
 function zoomIn() {
   if (!myChart) return
   const opt: any = myChart.getOption()
@@ -624,20 +652,11 @@ function zoomIn() {
   const start = dz?.start ?? 60
   const end = dz?.end ?? 100
   const span = end - start
-  if (span <= 3) return
-  const newSpan = Math.max(3, span * 0.75)
+  const minSpan = getMinZoomSpanPct()
+  if (span <= minSpan + 0.05) return
+  const newSpan = Math.max(minSpan, span * 0.75)
   const center = (start + end) / 2
-  let newStart = center - newSpan / 2
-  let newEnd = center + newSpan / 2
-  if (newStart < 0) {
-    newEnd = Math.min(100, newEnd - newStart)
-    newStart = 0
-  }
-  if (newEnd > 100) {
-    newStart = Math.max(0, newStart - (newEnd - 100))
-    newEnd = 100
-  }
-  applyZoom(newStart, newEnd)
+  applyZoom(center - newSpan / 2, center + newSpan / 2)
 }
 
 // 4. 缩小K线（视野扩大 33% 查看更多历史）
@@ -1110,11 +1129,11 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   const allMarkPoints = [...chanMarkPoints, ...userMarkPoints]
 
   const totalPoints = allDates.length
+  const minValueSpan = Math.max(1, Math.min(totalPoints - 1, MIN_VISIBLE_BARS - 1))
   // 视窗宽度默认展示最近 70 根真实 K 线 + 12 根未来空白（K线离右边 100-200PX，右侧留出充足空白空隙）
   const visibleCount = Math.min(totalPoints, 70 + RIGHT_OFFSET_COUNT)
   const defaultZoomStart = Math.max(0, 100 - (visibleCount / Math.max(totalPoints, 1)) * 100)
-  const zoomStart = preservedStart ?? defaultZoomStart
-  const zoomEnd = preservedEnd ?? 100
+  const [zoomStart, zoomEnd] = clampZoomWindow(preservedStart ?? defaultZoomStart, preservedEnd ?? 100)
 
   const option: echarts.EChartsOption = {
     backgroundColor: 'transparent',
@@ -1277,6 +1296,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
       {
         type: 'inside',
         xAxisIndex: [0, 1, 2],
+        minValueSpan,
         start: zoomStart,
         end: zoomEnd,
       },
@@ -1289,6 +1309,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
         borderColor: '#374151',
         fillerColor: 'rgba(59, 130, 246, 0.2)',
         handleStyle: { color: '#3b82f6' },
+        minValueSpan,
         start: zoomStart,
         end: zoomEnd,
       },
@@ -1298,6 +1319,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
       {
         name: 'K线',
         type: 'candlestick',
+        barMaxWidth: MAX_CANDLE_WIDTH,
         data: ohlc,
         itemStyle: {
           color: '#ef4444',
@@ -1347,6 +1369,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
       {
         name: '成交量',
         type: 'bar',
+        barMaxWidth: MAX_CANDLE_WIDTH,
         xAxisIndex: 1,
         yAxisIndex: 1,
         data: volumes.map((v: any) => ({

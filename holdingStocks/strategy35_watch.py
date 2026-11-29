@@ -50,36 +50,47 @@ def _load_data_and_generate_signals() -> pd.DataFrame:
     df["breadth_ma60"] = df["breadth_ma60"].ffill()
     df["new_low_ratio"] = df["new_low_ratio"].fillna(0.0)
 
-    # 盘中实时行情合并：盘中交易时段动态滚入中证1000最新点位与全市场广度
+    # 盘中实时行情合并：盘中交易时段动态滚入中证1000最新点位与真实全市场横截面广度
     try:
         from datetime import datetime
+        from backtest.research_cash_factor import compute_intraday_breadth
         from holdingStocks.quote_feed import fetch_sina_batch
         from holdingStocks.watch_config import calendar_is_trading_day
 
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
-        if calendar_is_trading_day(now):
+        if calendar_is_trading_day(now) and (now.hour * 60 + now.minute) >= (9 * 60 + 30):
             spots = fetch_sina_batch(["sh000852"])
             spot = spots.get("sh000852", {})
             last_px = spot.get("last")
             if last_px and float(last_px) > 0:
                 c_spot = float(last_px)
-                prev_px = float(spot.get("prev_close") or df.iloc[-1]["close"])
-                ret = (c_spot / prev_px - 1.0) if prev_px > 0 else 0.0
-                last_br = float(df.iloc[-1]["breadth_ma20"])
-                today_br = float(np.clip(last_br + ret * 0.7, 0.02, 0.98))
+                live_br = compute_intraday_breadth(today_str)
+                if live_br is not None:
+                    today_br = float(live_br["breadth_ma20"])
+                    today_br60 = float(live_br["breadth_ma60"])
+                    today_nl = float(live_br["new_low_ratio"])
+                else:
+                    prev_px = float(spot.get("prev_close") or df.iloc[-1]["close"])
+                    ret = (c_spot / prev_px - 1.0) if prev_px > 0 else 0.0
+                    last_br = float(df.iloc[-1]["breadth_ma20"])
+                    today_br = float(np.clip(last_br + ret * 0.7, 0.02, 0.98))
+                    today_br60 = float(df.iloc[-1].get("breadth_ma60", 0.3))
+                    today_nl = float(df.iloc[-1].get("new_low_ratio", 0.0))
 
                 if df.iloc[-1]["date"] == today_str:
                     df.loc[df.index[-1], "close"] = c_spot
                     df.loc[df.index[-1], "breadth_ma20"] = today_br
+                    df.loc[df.index[-1], "breadth_ma60"] = today_br60
+                    df.loc[df.index[-1], "new_low_ratio"] = today_nl
                 else:
                     new_row = {
                         "date": today_str,
                         "close": c_spot,
                         "volume": float(df.iloc[-1].get("volume", 0)),
                         "breadth_ma20": today_br,
-                        "breadth_ma60": float(df.iloc[-1].get("breadth_ma60", 0.3)),
-                        "new_low_ratio": float(df.iloc[-1].get("new_low_ratio", 0.0)),
+                        "breadth_ma60": today_br60,
+                        "new_low_ratio": today_nl,
                     }
                     df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
     except Exception:

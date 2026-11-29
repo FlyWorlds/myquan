@@ -14,22 +14,46 @@ from __future__ import annotations
 import glob
 import os
 import json
+import threading
 import time
-from datetime import datetime
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
 import akshare as ak
 
+_BREADTH_LOCK = threading.Lock()
+_LAST_BREADTH_REFRESH_TS = 0.0
+_BREADTH_BASELINE_CACHE: dict[str, object] = {"date": None, "df": None}
+_ETF_PREFIXES = ("sh58", "sh51", "sh56", "sh50", "sz15", "sz16")
+
+
+def _latest_completed_trading_day(now: datetime | None = None) -> str:
+    """Return latest completed A-share trading day (YYYY-MM-DD)."""
+    ts = now or datetime.now()
+    try:
+        from holdingStocks.trading_calendar import last_trading_day_on_or_before, previous_trading_day, is_trading_day
+        d = ts.date()
+        if is_trading_day(d) and (ts.hour * 60 + ts.minute) < (15 * 60 + 5):
+            return str(previous_trading_day(d))
+        return str(last_trading_day_on_or_before(d))
+    except Exception:
+        d = ts.date()
+        while d.weekday() >= 5:
+            d -= timedelta(days=1)
+        return d.strftime("%Y-%m-%d")
+
+
 # 1. 获取基准指数数据
 def get_index_data(symbol='sh000852', name='中证1000', force_refresh=False):
     cache_file = f'data_cache/index_{symbol}_daily.parquet'
-    from datetime import datetime, timedelta
     need_fetch = force_refresh or not os.path.exists(cache_file)
     if not need_fetch:
         df = pd.read_parquet(cache_file)
         latest_date = str(df.iloc[-1]['date'])[:10]
-        yesterday_str = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
-        if latest_date < yesterday_str:
+        target_date = _latest_completed_trading_day()
+        if latest_date < target_date:
             need_fetch = True
 
     if need_fetch:
@@ -47,57 +71,294 @@ def get_index_data(symbol='sh000852', name='中证1000', force_refresh=False):
                 raise e
     return df
 
-# 2. 构建全市场横截面广度指标 (Market Breadth)
-def build_market_breadth():
-    cache_file = 'data_cache/market_breadth_cross_section.parquet'
-    if os.path.exists(cache_file):
-        print("从缓存加载全市场广度数据...")
-        return pd.read_parquet(cache_file)
 
-    print("正在从 1100+ 只个股日线构建全市场广度数据 (2020-2026)...")
-    files = glob.glob('data_cache/*_daily_qfq.parquet')
-    stock_records = []
-    
-    for i, f in enumerate(files):
+def _breadth_stock_files() -> list[str]:
+    files = sorted(glob.glob('data_cache/*_daily_qfq.parquet'))
+    return [
+        f for f in files
+        if not os.path.basename(f).startswith(_ETF_PREFIXES)
+    ]
+
+
+def _fetch_tx_daily_tail(symbol: str, count: int = 100) -> pd.DataFrame | None:
+    try:
+        from holdingStocks.market_http import fetch_kline_rows
+    except ImportError:
+        from market_http import fetch_kline_rows
+    rows = fetch_kline_rows(symbol, "daily", count=count, vol_multiplier=100.0)
+    if not rows:
+        return None
+    for r in rows:
+        r["symbol"] = symbol
+    return pd.DataFrame(rows)[["date", "open", "close", "high", "low", "volume", "symbol"]]
+
+
+def _update_stale_stock_daily_files(files: list[str], target_date: str) -> int:
+    """Incrementally update cached stock daily parquets behind target_date via Tencent QFQ kline."""
+    stale: list[tuple[str, str]] = []
+    for f in files:
+        sym = os.path.basename(f).split("_")[0]
         try:
-            df = pd.read_parquet(f)
-            if df.empty or 'close' not in df.columns or len(df) < 60:
+            d = pd.read_parquet(f, columns=["date"])
+            if d.empty:
+                stale.append((f, sym))
                 continue
-            df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
-            df = df.sort_values('date').reset_index(drop=True)
-            df['ma20'] = df['close'].rolling(20).mean()
-            df['ma60'] = df['close'].rolling(60).mean()
-            df['above_ma20'] = (df['close'] > df['ma20']).astype(int)
-            df['above_ma60'] = (df['close'] > df['ma60']).astype(int)
-            
-            # 过去20日新低
-            df['low_20'] = df['low'].rolling(20).min()
-            df['is_new_low'] = (df['close'] <= df['low_20']).astype(int)
-            
-            sub = df[['date', 'above_ma20', 'above_ma60', 'is_new_low']].dropna()
-            stock_records.append(sub)
+            max_dt = str(pd.to_datetime(d["date"]).max())[:10]
+            if max_dt < target_date:
+                stale.append((f, sym))
         except Exception:
-            continue
-        if (i + 1) % 200 == 0:
-            print(f"  已处理 {i+1}/{len(files)} 只个股...")
+            stale.append((f, sym))
 
-    all_stocks = pd.concat(stock_records, ignore_index=True)
-    grouped = all_stocks.groupby('date').agg(
-        total_stocks=('above_ma20', 'count'),
-        stocks_above_ma20=('above_ma20', 'sum'),
-        stocks_above_ma60=('above_ma60', 'sum'),
-        stocks_new_low=('is_new_low', 'sum')
-    ).reset_index()
+    if not stale:
+        return 0
 
-    grouped['breadth_ma20'] = grouped['stocks_above_ma20'] / grouped['total_stocks']
-    grouped['breadth_ma60'] = grouped['stocks_above_ma60'] / grouped['total_stocks']
-    grouped['new_low_ratio'] = grouped['stocks_new_low'] / grouped['total_stocks']
-    
-    # 过滤掉标的太少的前期日期
-    grouped = grouped[grouped['total_stocks'] >= 100].sort_values('date').reset_index(drop=True)
-    grouped.to_parquet(cache_file)
-    print(f"全市场广度指标构建完成，共 {len(grouped)} 个交易日。")
-    return grouped
+    print(f"正在更新 {len(stale)}/{len(files)} 只个股最新日线至 {target_date}...")
+
+    def _update_one(item: tuple[str, str]) -> int:
+        fpath, sym = item
+        tail = _fetch_tx_daily_tail(sym, count=100)
+        if tail is None or tail.empty:
+            return 0
+        try:
+            old = pd.read_parquet(fpath)
+            old_dates = pd.to_datetime(old["date"]).dt.strftime("%Y-%m-%d")
+            old = old.copy()
+            old["date_str"] = old_dates
+            min_tail = str(tail["date"].min())
+            keep_old = old[old["date_str"] < min_tail].drop(columns=["date_str"])
+            if not keep_old.empty:
+                keep_old = keep_old.copy()
+                keep_old["date"] = pd.to_datetime(keep_old["date"]).dt.strftime("%Y-%m-%d")
+            merged = pd.concat([keep_old, tail], ignore_index=True)
+            merged = merged.drop_duplicates(subset=["date"], keep="last").sort_values("date").reset_index(drop=True)
+            tmp = fpath + ".tmp"
+            merged.to_parquet(tmp)
+            os.replace(tmp, fpath)
+            return 1
+        except Exception:
+            return 0
+
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        updated = sum(ex.map(_update_one, stale))
+    print(f"个股日线增量更新完成: {updated}/{len(stale)} 只。")
+    return updated
+
+
+def _breadth_cache_needs_refresh(cache_file: str, target_date: str) -> bool:
+    if not os.path.exists(cache_file):
+        return True
+    try:
+        cached = pd.read_parquet(cache_file)
+        if cached.empty:
+            return True
+        max_dt = str(cached["date"].max())[:10]
+        if max_dt < target_date:
+            return True
+        # Also detect legacy manually patched rows or missing tech breadth columns
+        if "tech_breadth_ma20" not in cached.columns:
+            return True
+        recent = cached[cached["date"] >= "2026-11-13"]
+        if not recent.empty:
+            exact = recent["stocks_above_ma20"] / recent["total_stocks"]
+            if (recent["breadth_ma20"] - exact).abs().max() > 1e-4:
+                return True
+        return False
+    except Exception:
+        return True
+
+
+def _save_intraday_baseline(baseline_rows: list[dict]) -> None:
+    if not baseline_rows:
+        return
+    base_file = "data_cache/breadth_intraday_baseline.parquet"
+    bdf = pd.DataFrame(baseline_rows)
+    tmp = base_file + ".tmp"
+    bdf.to_parquet(tmp)
+    os.replace(tmp, base_file)
+    _BREADTH_BASELINE_CACHE["date"] = str(bdf["last_date"].max())
+    _BREADTH_BASELINE_CACHE["df"] = bdf
+
+
+def compute_intraday_breadth(today_str: str) -> dict[str, float | int] | None:
+    """Compute real-time cross-sectional MA20/MA60/new-low breadth via Tencent batch quotes."""
+    base_file = "data_cache/breadth_intraday_baseline.parquet"
+    bdf = _BREADTH_BASELINE_CACHE.get("df")
+    if bdf is None or len(bdf) == 0:
+        if not os.path.exists(base_file):
+            return None
+        bdf = pd.read_parquet(base_file)
+        _BREADTH_BASELINE_CACHE["df"] = bdf
+
+    if bdf is None or bdf.empty:
+        return None
+    # Exclude stocks whose baseline already includes today's close
+    bdf = bdf[bdf["last_date"] < today_str]
+    if bdf.empty:
+        return None
+
+    symbols = bdf["symbol"].tolist()
+    chunks = [symbols[i:i + 60] for i in range(0, len(symbols), 60)]
+
+    def _fetch_chunk(chunk: list[str]) -> dict[str, tuple[float, float]]:
+        try:
+            from holdingStocks.market_http import fetch_qt_lines
+        except ImportError:
+            from market_http import fetch_qt_lines
+        out: dict[str, tuple[float, float]] = {}
+        try:
+            content = fetch_qt_lines(",".join(chunk), timeout=4.5)
+            for line in content.split(";"):
+                if "~" not in line:
+                    continue
+                parts = line.split("~")
+                sym = parts[0].split("=")[0].replace("v_", "").strip()
+                last_px = float(parts[3]) if len(parts) > 3 and parts[3] else 0.0
+                low_px = float(parts[34]) if len(parts) > 34 and parts[34] else last_px
+                if last_px > 0:
+                    out[sym] = (last_px, low_px if low_px > 0 else last_px)
+        except Exception:
+            pass
+        return out
+
+    live_map: dict[str, tuple[float, float]] = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for chunk_res in ex.map(_fetch_chunk, chunks):
+            live_map.update(chunk_res)
+
+    if len(live_map) < 200:
+        return None
+
+    closes = bdf["symbol"].map(lambda s: live_map.get(s, (np.nan, np.nan))[0]).to_numpy(dtype=float)
+    lows = bdf["symbol"].map(lambda s: live_map.get(s, (np.nan, np.nan))[1]).to_numpy(dtype=float)
+    valid = np.isfinite(closes) & (closes > 0)
+    if valid.sum() < 200:
+        return None
+
+    c_v = closes[valid]
+    l_v = lows[valid]
+    sum19 = bdf["sum19"].to_numpy(dtype=float)[valid]
+    sum59 = bdf["sum59"].to_numpy(dtype=float)[valid]
+    min_low19 = bdf["min_low19"].to_numpy(dtype=float)[valid]
+    is_tech = bdf["is_tech"].to_numpy(dtype=bool)[valid]
+
+    ma20 = (sum19 + c_v) / 20.0
+    ma60 = (sum59 + c_v) / 60.0
+    above20 = c_v > ma20
+    above60 = c_v > ma60
+    new_low = c_v <= np.minimum(min_low19, l_v)
+
+    total = int(valid.sum())
+    tech_total = int(is_tech.sum())
+    return {
+        "total_stocks": total,
+        "breadth_ma20": float(above20.mean()),
+        "breadth_ma60": float(above60.mean()),
+        "new_low_ratio": float(new_low.mean()),
+        "tech_total_stocks": tech_total,
+        "tech_breadth_ma20": float(above20[is_tech].mean()) if tech_total > 0 else float(above20.mean()),
+        "tech_new_low_ratio": float(new_low[is_tech].mean()) if tech_total > 0 else float(new_low.mean()),
+    }
+
+
+# 2. 构建全市场横截面广度指标 (Market Breadth)
+def build_market_breadth(force_refresh: bool = False):
+    global _LAST_BREADTH_REFRESH_TS
+    cache_file = 'data_cache/market_breadth_cross_section.parquet'
+    target_date = _latest_completed_trading_day()
+
+    with _BREADTH_LOCK:
+        if not force_refresh and not _breadth_cache_needs_refresh(cache_file, target_date):
+            return pd.read_parquet(cache_file)
+
+        now_m = time.monotonic()
+        if not force_refresh and os.path.exists(cache_file) and (now_m - _LAST_BREADTH_REFRESH_TS < 120.0):
+            return pd.read_parquet(cache_file)
+        _LAST_BREADTH_REFRESH_TS = now_m
+
+        files = _breadth_stock_files()
+        _update_stale_stock_daily_files(files, target_date)
+
+        print(f"正在从 {len(files)} 只个股日线构建全市场真实广度数据...")
+        stock_records = []
+        baseline_rows = []
+
+        for f in files:
+            try:
+                sym = os.path.basename(f).split('_')[0]
+                is_tech = sym.startswith(('sh68', 'sz30'))
+                df = pd.read_parquet(f)
+                if df.empty or 'close' not in df.columns or len(df) < 60:
+                    continue
+                df = df.copy()
+                df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
+                df = df.drop_duplicates(subset=['date'], keep='last').sort_values('date').reset_index(drop=True)
+                df['ma20'] = df['close'].rolling(20).mean()
+                df['ma60'] = df['close'].rolling(60).mean()
+                df['above_ma20'] = (df['close'] > df['ma20']).astype(int)
+                df['above_ma60'] = (df['close'] > df['ma60']).astype(int)
+
+                # 过去20日新低
+                df['low_20'] = df['low'].rolling(20).min()
+                df['is_new_low'] = (df['close'] <= df['low_20']).astype(int)
+
+                sub = df[['date', 'above_ma20', 'above_ma60', 'is_new_low']].dropna().copy()
+                sub['is_tech'] = 1 if is_tech else 0
+                stock_records.append(sub)
+
+                if len(df) >= 59 and str(df['date'].iloc[-1]) >= '2026-10-01':
+                    baseline_rows.append({
+                        'symbol': sym,
+                        'is_tech': bool(is_tech),
+                        'last_date': str(df['date'].iloc[-1]),
+                        'sum19': float(df['close'].iloc[-19:].sum()),
+                        'sum59': float(df['close'].iloc[-59:].sum()),
+                        'min_low19': float(df['low'].iloc[-19:].min()),
+                    })
+            except Exception:
+                continue
+
+        if not stock_records:
+            if os.path.exists(cache_file):
+                return pd.read_parquet(cache_file)
+            raise RuntimeError("未能读取任何个股日线构建全市场广度")
+
+        all_stocks = pd.concat(stock_records, ignore_index=True)
+        grouped = all_stocks.groupby('date').agg(
+            total_stocks=('above_ma20', 'count'),
+            stocks_above_ma20=('above_ma20', 'sum'),
+            stocks_above_ma60=('above_ma60', 'sum'),
+            stocks_new_low=('is_new_low', 'sum'),
+        ).reset_index()
+
+        tech_only = all_stocks[all_stocks['is_tech'] == 1].groupby('date').agg(
+            tech_total_stocks=('above_ma20', 'count'),
+            tech_above_ma20=('above_ma20', 'sum'),
+            tech_new_low=('is_new_low', 'sum'),
+        ).reset_index()
+
+        grouped = pd.merge(grouped, tech_only, on='date', how='left')
+        grouped['breadth_ma20'] = grouped['stocks_above_ma20'] / grouped['total_stocks']
+        grouped['breadth_ma60'] = grouped['stocks_above_ma60'] / grouped['total_stocks']
+        grouped['new_low_ratio'] = grouped['stocks_new_low'] / grouped['total_stocks']
+        grouped['tech_breadth_ma20'] = np.where(
+            grouped['tech_total_stocks'].fillna(0) >= 50,
+            grouped['tech_above_ma20'] / grouped['tech_total_stocks'],
+            grouped['breadth_ma20'],
+        )
+        grouped['tech_new_low_ratio'] = np.where(
+            grouped['tech_total_stocks'].fillna(0) >= 50,
+            grouped['tech_new_low'] / grouped['tech_total_stocks'],
+            grouped['new_low_ratio'],
+        )
+
+        # 过滤掉标的太少的前期日期
+        grouped = grouped[grouped['total_stocks'] >= 100].sort_values('date').reset_index(drop=True)
+        tmp = cache_file + '.tmp'
+        grouped.to_parquet(tmp)
+        os.replace(tmp, cache_file)
+        _save_intraday_baseline(baseline_rows)
+        print(f"全市场真实广度构建完成，共 {len(grouped)} 个交易日，截至 {grouped['date'].iloc[-1]}。")
+        return grouped
 
 
 # 3. 计算各类空仓信号

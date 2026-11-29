@@ -126,19 +126,19 @@ def is_etf_t0(code_or_symbol: str) -> bool:
 
 
 def fetch_etf_batch_quotes() -> list[dict[str, Any]]:
-    """批量从腾讯行情源拉取 ETF 最新报价。"""
+    """批量从腾讯行情源拉取 ETF 最新报价（带 501/WAF 熔断与多域名备选）。"""
+    try:
+        from holdingStocks.market_http import fetch_qt_lines
+    except ImportError:
+        from market_http import fetch_qt_lines
     symbols = [it["symbol"] for it in ETF_CATALOG]
-    headers = {"User-Agent": "Mozilla/5.0"}
     batch_size = 30
     quote_map: dict[str, dict[str, Any]] = {}
 
     for i in range(0, len(symbols), batch_size):
         chunk = symbols[i : i + batch_size]
-        url = f"https://qt.gtimg.cn/q={','.join(chunk)}"
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=4) as resp:
-                content = resp.read().decode("gbk", errors="ignore")
+            content = fetch_qt_lines(",".join(chunk), timeout=4.5)
             for line in content.split(";"):
                 line = line.strip()
                 if not line or "~" not in line:

@@ -28,6 +28,11 @@ from typing import Any, Callable
 import numpy as np
 import pandas as pd
 
+try:
+    from holdingStocks.market_http import fetch_kline_rows, fetch_qt_lines
+except ImportError:
+    from market_http import fetch_kline_rows, fetch_qt_lines
+
 from czsc import RawBar, CZSC, ZS, Direction, Freq
 from strategy.data import fetch_daily
 
@@ -746,29 +751,15 @@ def get_strategy2_chart_data(code: str, name: str = "", is_sector: bool = False)
 
 def _fetch_benchmark_daily(start_date: str = "", end_date: str = "") -> pd.DataFrame:
     """获取中证全指 (sh000985) 日线行情与走势对齐。"""
-    import urllib.request
     try:
-        url = "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000985,day,,,640,qfq"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            day_data = data.get("data", {}).get("sh000985", {}).get("day", [])
-            rows = []
-            for d in day_data:
-                rows.append({
-                    "date": str(d[0])[:10],
-                    "open": float(d[1]),
-                    "close": float(d[2]),
-                    "high": float(d[3]),
-                    "low": float(d[4]),
-                })
-            if rows:
-                df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-                if start_date:
-                    df = df[df["date"] >= start_date]
-                if end_date:
-                    df = df[df["date"] <= end_date]
-                return df.reset_index(drop=True)
+        rows = fetch_kline_rows("sh000985", "daily", count=640, start_date=start_date)
+        if rows:
+            df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+            if start_date:
+                df = df[df["date"] >= start_date]
+            if end_date:
+                df = df[df["date"] <= end_date]
+            return df.reset_index(drop=True)
     except Exception as e:
         print(f"[STRATEGY2] 获取中证全指K线失败: {e}")
     try:
@@ -1087,12 +1078,8 @@ def is_etf_code(code_or_symbol: str, name: str = "") -> bool:
 
 def fetch_tx_quote_summary(symbol: str) -> dict[str, Any]:
     """获取最新个股或ETF的实时快照（名称、现价、涨跌幅、成交量等）。"""
-    headers = {"User-Agent": "Mozilla/5.0"}
-    url = f"https://qt.gtimg.cn/q={symbol}"
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            content = resp.read().decode("gbk", errors="ignore")
+        content = fetch_qt_lines(symbol, timeout=5.0)
         if "~" in content:
             parts = content.split("~")
             name = parts[1] if len(parts) > 1 else symbol
@@ -1136,73 +1123,15 @@ def fetch_tx_quote_summary(symbol: str) -> dict[str, Any]:
 
 
 def fetch_chan_kline(symbol: str, period: str = "daily") -> pd.DataFrame:
-    """按周期获取K线数据：日K(2024至今)、30m(近半年)、intraday(分时5分钟)。"""
-    headers = {"User-Agent": "Mozilla/5.0"}
-    rows: list[dict[str, Any]] = []
+    """按周期获取K线数据（抗 501/WAF 熔断 + 腾讯/东财多源自动切换）。"""
     if period == "daily":
-        url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,2024-01-01,,640,qfq"
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            body = data.get("data", {}).get(symbol, {})
-            raw_bars = body.get("qfqday") or body.get("day") or []
-            for b in raw_bars:
-                if str(b[0]) >= "2024-01-01":
-                    rows.append({
-                        "date": str(b[0]),
-                        "open": float(b[1]),
-                        "close": float(b[2]),
-                        "high": float(b[3]),
-                        "low": float(b[4]),
-                        "vol": float(b[5]),
-                        "amount": float(b[8]) if len(b) > 8 else 0.0,
-                    })
-        except Exception:
-            pass
+        rows = fetch_kline_rows(symbol, "daily", count=640, start_date="2024-01-01")
     elif period == "30m":
-        url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m30,,640"
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            raw_bars = data.get("data", {}).get(symbol, {}).get("m30", [])
-            for b in raw_bars:
-                raw_dt = str(b[0])
-                dt_str = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]} {raw_dt[8:10]}:{raw_dt[10:12]}" if len(raw_dt) >= 12 else raw_dt
-                rows.append({
-                    "date": dt_str,
-                    "open": float(b[1]),
-                    "close": float(b[2]),
-                    "high": float(b[3]),
-                    "low": float(b[4]),
-                    "vol": float(b[5]),
-                    "amount": 0.0,
-                })
-        except Exception:
-            pass
+        rows = fetch_kline_rows(symbol, "30m", count=640)
     elif period == "intraday":
-        url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m5,,240"
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            raw_bars = data.get("data", {}).get(symbol, {}).get("m5", [])
-            for b in raw_bars:
-                raw_dt = str(b[0])
-                dt_str = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]} {raw_dt[8:10]}:{raw_dt[10:12]}" if len(raw_dt) >= 12 else raw_dt
-                rows.append({
-                    "date": dt_str,
-                    "open": float(b[1]),
-                    "close": float(b[2]),
-                    "high": float(b[3]),
-                    "low": float(b[4]),
-                    "vol": float(b[5]),
-                    "amount": 0.0,
-                })
-        except Exception:
-            pass
-
+        rows = fetch_kline_rows(symbol, "intraday", count=240)
+    else:
+        rows = []
     return pd.DataFrame(rows)
 
 

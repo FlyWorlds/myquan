@@ -38,13 +38,13 @@ ALL_WEATHER_UNIVERSE = [
 
 
 def _fetch_tencent_quotes(symbols: list[str]) -> dict[str, dict[str, float]]:
-    headers = {"User-Agent": "Mozilla/5.0"}
-    url = f"https://qt.gtimg.cn/q={','.join(symbols)}"
+    try:
+        from holdingStocks.market_http import fetch_qt_lines
+    except ImportError:
+        from market_http import fetch_qt_lines
     res = {}
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=4) as resp:
-            content = resp.read().decode("gbk", errors="ignore")
+        content = fetch_qt_lines(",".join(symbols), timeout=4.5)
         for line in content.split(";"):
             line = line.strip()
             if not line or "~" not in line:

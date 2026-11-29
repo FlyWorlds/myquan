@@ -25,30 +25,19 @@ HISTORY_FILE = Path(__file__).resolve().parent / "strategy1_backtest_history.jso
 
 def _get_sh_index_7d() -> pd.DataFrame:
     """获取中证全指（000985 / sh000985）最近交易日的日 K 线数据，支持盘中行情拼接。"""
-    import urllib.request
-
-    # 1. 优先获取腾讯日线接口（中证全指代码：sh000985）
     try:
-        url = "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sh000985,day,,,20,qfq"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            day_data = data.get("data", {}).get("sh000985", {}).get("day", [])
-            rows = []
-            for d in day_data:
-                rows.append({
-                    "date": str(d[0])[:10],
-                    "open": float(d[1]),
-                    "close": float(d[2]),
-                    "high": float(d[3]),
-                    "low": float(d[4]),
-                    "volume": float(d[5]),
-                })
-            if rows:
-                df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-                return df.tail(8).reset_index(drop=True)
+        from holdingStocks.market_http import fetch_kline_rows
+    except ImportError:
+        from market_http import fetch_kline_rows
+
+    # 1. 优先通过抗 501 网关拉取（腾讯 + 东财多源自动切换）
+    try:
+        rows = fetch_kline_rows("sh000985", "daily", count=20)
+        if rows:
+            df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+            return df[["date", "open", "close", "high", "low", "volume"]].tail(8).reset_index(drop=True)
     except Exception as e:
-        print(f"[BACKTEST] 获取中证全指腾讯K线失败: {e}")
+        print(f"[BACKTEST] 获取中证全指K线失败: {e}")
 
     # 2. 备用源：akshare
     try:

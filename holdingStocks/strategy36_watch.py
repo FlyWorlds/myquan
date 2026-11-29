@@ -54,15 +54,16 @@ def _load_tech_data_and_generate_signals() -> pd.DataFrame:
     df["sz_close"] = df["sz_close"].ffill()
     df["kc_close"] = df["kc_close"].ffill()
 
-    # 盘中实时行情无缝合并：盘中交易时段动态滚入最新指数点位与科技微观广度
+    # 盘中实时行情无缝合并：盘中交易时段动态滚入最新指数点位与真实科技微观广度
     try:
         from datetime import datetime
+        from backtest.research_cash_factor import compute_intraday_breadth
         from holdingStocks.quote_feed import fetch_sina_batch
         from holdingStocks.watch_config import calendar_is_trading_day
 
         now = datetime.now()
         today_str = now.strftime("%Y-%m-%d")
-        if calendar_is_trading_day(now):
+        if calendar_is_trading_day(now) and (now.hour * 60 + now.minute) >= (9 * 60 + 30):
             spots = fetch_sina_batch(["sz399006", "sz399001", "sh000688"])
             cyb_spot = spots.get("sz399006", {})
             cyb_last = cyb_spot.get("last")
@@ -71,17 +72,34 @@ def _load_tech_data_and_generate_signals() -> pd.DataFrame:
                 sz_c = float(spots.get("sz399001", {}).get("last") or df.iloc[-1]["sz_close"])
                 kc_c = float(spots.get("sh000688", {}).get("last") or df.iloc[-1]["kc_close"])
 
-                # 估算今日盘中实时微观广度
-                cyb_prev = float(cyb_spot.get("prev_close") or df.iloc[-1]["cyb_close"])
-                cyb_ret = (cyb_c / cyb_prev - 1.0) if cyb_prev > 0 else 0.0
-                last_br = float(df.iloc[-1]["breadth_ma20"])
-                today_br = float(np.clip(last_br + cyb_ret * 0.7, 0.02, 0.98))
+                live_br = compute_intraday_breadth(today_str)
+                if live_br is not None:
+                    today_br = float(live_br["breadth_ma20"])
+                    today_br60 = float(live_br["breadth_ma60"])
+                    today_nl = float(live_br["new_low_ratio"])
+                    today_tech_br = float(live_br["tech_breadth_ma20"])
+                    today_tech_nl = float(live_br["tech_new_low_ratio"])
+                else:
+                    cyb_prev = float(cyb_spot.get("prev_close") or df.iloc[-1]["cyb_close"])
+                    cyb_ret = (cyb_c / cyb_prev - 1.0) if cyb_prev > 0 else 0.0
+                    last_br = float(df.iloc[-1]["breadth_ma20"])
+                    today_br = float(np.clip(last_br + cyb_ret * 0.7, 0.02, 0.98))
+                    today_br60 = float(df.iloc[-1].get("breadth_ma60", 0.3))
+                    today_nl = float(df.iloc[-1].get("new_low_ratio", 0.0))
+                    today_tech_br = np.nan
+                    today_tech_nl = np.nan
 
                 if df.iloc[-1]["date"] == today_str:
                     df.loc[df.index[-1], "cyb_close"] = cyb_c
                     df.loc[df.index[-1], "sz_close"] = sz_c
                     df.loc[df.index[-1], "kc_close"] = kc_c
                     df.loc[df.index[-1], "breadth_ma20"] = today_br
+                    df.loc[df.index[-1], "breadth_ma60"] = today_br60
+                    df.loc[df.index[-1], "new_low_ratio"] = today_nl
+                    if "tech_breadth_ma20" in df.columns and not pd.isna(today_tech_br):
+                        df.loc[df.index[-1], "tech_breadth_ma20"] = today_tech_br
+                    if "tech_new_low_ratio" in df.columns and not pd.isna(today_tech_nl):
+                        df.loc[df.index[-1], "tech_new_low_ratio"] = today_tech_nl
                 else:
                     new_row = {
                         "date": today_str,
@@ -90,15 +108,15 @@ def _load_tech_data_and_generate_signals() -> pd.DataFrame:
                         "sz_close": sz_c,
                         "kc_close": kc_c,
                         "breadth_ma20": today_br,
-                        "breadth_ma60": float(df.iloc[-1].get("breadth_ma60", 0.3)),
-                        "new_low_ratio": float(df.iloc[-1].get("new_low_ratio", 0.0)),
+                        "breadth_ma60": today_br60,
+                        "new_low_ratio": today_nl,
+                        "tech_breadth_ma20": today_tech_br,
+                        "tech_new_low_ratio": today_tech_nl,
                     }
                     df = pd.concat([df, pd.DataFrame([new_row])], ignore_index=True)
     except Exception:
         pass
 
-    # 科技池波动弹性：科技股 Beta 高，低位超跌更深，高位冲顶更高
-    # 科技广度由横截面广度与创业板动量修正合成
     df["breadth_ma20"] = df["breadth_ma20"].ffill()
     df["breadth_ma60"] = df["breadth_ma60"].ffill()
     df["new_low_ratio"] = df["new_low_ratio"].fillna(0.0)
@@ -113,10 +131,21 @@ def _load_tech_data_and_generate_signals() -> pd.DataFrame:
     # 计算科创50 MA60
     df["kc_ma60"] = df["kc_close"].rolling(DEFAULT_TREND_MA).mean()
 
-    # 科技池广度：在高弹性阶段更敏锐
+    # 优先使用真实科技成长个股(科创+创业板)站上20日线比例，缺失日期才回退为创业板动量修正
     cyb_bias = (df["cyb_close"] / df["cyb_ma20"] - 1.0).fillna(0.0)
-    df["tech_breadth"] = (df["breadth_ma20"] + cyb_bias * 0.45).clip(lower=0.02, upper=0.98)
-    df["tech_new_low"] = (df["new_low_ratio"] * 1.25).clip(lower=0.0, upper=0.90)
+    fallback_tb = (df["breadth_ma20"] + cyb_bias * 0.45).clip(lower=0.02, upper=0.98)
+    if "tech_breadth_ma20" in df.columns:
+        real_tb = df["tech_breadth_ma20"].ffill()
+        df["tech_breadth"] = real_tb.where(real_tb.notna(), fallback_tb).clip(lower=0.02, upper=0.98)
+    else:
+        df["tech_breadth"] = fallback_tb
+
+    fallback_nl = (df["new_low_ratio"] * 1.25).clip(lower=0.0, upper=0.90)
+    if "tech_new_low_ratio" in df.columns:
+        real_nl = df["tech_new_low_ratio"].ffill()
+        df["tech_new_low"] = real_nl.where(real_nl.notna(), fallback_nl).clip(lower=0.0, upper=0.90)
+    else:
+        df["tech_new_low"] = fallback_nl
 
     # 状态机时序计算
     signal_comp = np.zeros(len(df), dtype=bool)

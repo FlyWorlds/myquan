@@ -69,30 +69,19 @@ DEFAULT_BACKTEST_PARAMS: dict[str, Any] = {
 def _get_benchmark_data(bench_code: str = "000985", start_date: str = "2024-01-01", end_date: str = "") -> pd.DataFrame:
     """获取对比基准指数日线行情。"""
     code = "sh000985" if bench_code == "000985" else f"sh{bench_code}" if bench_code.startswith("000") else bench_code
-    import urllib.request
     try:
-        url = f"http://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={code},day,,,320,qfq"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            data = json.loads(resp.read().decode())
-            day_data = data.get("data", {}).get(code, {}).get("day", [])
-            rows = []
-            for d in day_data:
-                rows.append({
-                    "date": str(d[0])[:10],
-                    "open": float(d[1]),
-                    "close": float(d[2]),
-                    "high": float(d[3]),
-                    "low": float(d[4]),
-                    "volume": float(d[5]),
-                })
-            if rows:
-                df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
-                if start_date:
-                    df = df[df["date"] >= start_date]
-                if end_date:
-                    df = df[df["date"] <= end_date]
-                return df.reset_index(drop=True)
+        from holdingStocks.market_http import fetch_kline_rows
+    except ImportError:
+        from market_http import fetch_kline_rows
+    try:
+        rows = fetch_kline_rows(code, "daily", count=320, start_date=start_date)
+        if rows:
+            df = pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+            if start_date:
+                df = df[df["date"] >= start_date]
+            if end_date:
+                df = df[df["date"] <= end_date]
+            return df[["date", "open", "close", "high", "low", "volume"]].reset_index(drop=True)
     except Exception as e:
         print(f"[BACKTEST38] 获取基准行情失败: {e}")
 

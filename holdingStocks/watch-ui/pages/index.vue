@@ -81,7 +81,7 @@ const strategyTabs = computed(() => {
   return tabs.filter((tab) => !REMOVED_STRATEGIES.has(tab.id))
 })
 
-const validTabIds = computed(() => new Set(['holdings', 'strategy2', 'chan_analysis', ...strategyTabs.value.map((t) => t.id)]))
+const validTabIds = computed(() => new Set(['holdings', 'strategy2', 'chan_analysis', 'national_team', ...strategyTabs.value.map((t) => t.id)]))
 
 watch(
   strategyTabs,
@@ -109,7 +109,7 @@ watch(activeTab, (v) => {
   } catch {
     /* ignore */
   }
-  if (v === 'strategy2' || v === 'chan_analysis') {
+  if (v === 'strategy2' || v === 'chan_analysis' || v === 'national_team') {
     nextTick(() => {
       window.dispatchEvent(new Event('resize'))
     })
@@ -118,6 +118,7 @@ watch(activeTab, (v) => {
 
 function tabLabel(id: string) {
   if (id === 'strategy2' || id === 'chan_analysis') return '缠论2分析 (ETF)'
+  if (id === 'national_team') return '国家队ETF持仓'
   return strategyTabs.value.find((t) => t.id === id)?.label || id
 }
 
@@ -309,6 +310,17 @@ const closedCount = computed(() => closedHoldings.value.length)
           <span class="inline-block h-2 w-2 rounded-full bg-emerald-400"></span>
           缠论2分析 (ETF)
         </button>
+        <button
+          type="button"
+          role="tab"
+          class="tab-pill flex items-center gap-1.5"
+          :class="activeTab === 'national_team' ? 'tab-pill-active' : 'tab-pill-idle'"
+          :aria-selected="activeTab === 'national_team'"
+          @click="activeTab = 'national_team'"
+        >
+          <span class="inline-block h-2 w-2 rounded-full bg-amber-400"></span>
+          国家队ETF持仓
+        </button>
         <template v-for="tab in strategyTabs" :key="tab.id">
           <button
             v-if="tab.id !== 'strategy2'"
@@ -469,6 +481,11 @@ const closedCount = computed(() => closedHoldings.value.length)
       <!-- 缠论2分析 (ETF 专项) -->
       <section v-show="activeTab === 'strategy2' || activeTab === 'chan_analysis'">
         <ChanAnalysisWorkbench />
+      </section>
+
+      <!-- 国家队宽基 ETF 持仓 -->
+      <section v-show="activeTab === 'national_team'">
+        <NationalTeamEtfPanel />
       </section>
     </template>
 
