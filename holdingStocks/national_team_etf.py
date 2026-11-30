@@ -471,7 +471,7 @@ def _fetch_live_quotes() -> dict[str, dict[str, Any]]:
     )
     out: dict[str, dict[str, Any]] = {}
     try:
-        data = json.loads(_http_get_text(url, headers={"Referer": "https://quote.eastmoney.com/"}, timeout=6.0))
+        data = json.loads(_http_get_text(url, headers={"Referer": "https://quote.eastmoney.com/"}, timeout=4.0))
         for item in (data.get("data") or {}).get("diff") or []:
             code = str(item.get("f12") or "").strip()
             if not code:
@@ -486,6 +486,69 @@ def _fetch_live_quotes() -> dict[str, dict[str, Any]]:
             }
     except Exception:
         pass
+    missing = [item for item in NATIONAL_TEAM_ETFS if item["code"] not in out]
+    if not missing:
+        return out
+    sinas = [f"{item['exchange']}{item['code']}" for item in missing]
+    try:
+        try:
+            from holdingStocks.market_http import fetch_qt_lines
+        except ImportError:
+            from market_http import fetch_qt_lines
+        content = fetch_qt_lines(",".join(sinas), timeout=4.5)
+        for line in content.split(";"):
+            line = line.strip()
+            if not line or "~" not in line:
+                continue
+            parts = line.split("~")
+            code = str(parts[2] if len(parts) > 2 else "").strip()
+            if not code or code in out:
+                continue
+            price = float(parts[3]) if len(parts) > 3 and parts[3] else 0.0
+            chg = float(parts[32]) if len(parts) > 32 and parts[32] else None
+            amt_wan = float(parts[37]) if len(parts) > 37 and parts[37] else 0.0
+            if price > 0:
+                out[code] = {
+                    "price": price,
+                    "change_pct": chg,
+                    "amount_yi": round(amt_wan / 10000.0, 2) if amt_wan > 0 else None,
+                    "turnover_pct": None,
+                    "live_shares": None,
+                    "live_scale": None,
+                }
+    except Exception:
+        pass
+    still_missing = [f"{item['exchange']}{item['code']}" for item in NATIONAL_TEAM_ETFS if item["code"] not in out]
+    if still_missing:
+        try:
+            try:
+                from holdingStocks.quote_feed import fetch_sina_batch
+            except ImportError:
+                from quote_feed import fetch_sina_batch
+            sina_quotes = fetch_sina_batch(still_missing, timeout=5)
+            for item in NATIONAL_TEAM_ETFS:
+                code = item["code"]
+                if code in out:
+                    continue
+                q = sina_quotes.get(f"{item['exchange']}{code}")
+                price = float((q or {}).get("last") or (q or {}).get("price") or 0.0)
+                if q and price > 0:
+                    prev_close = float(q.get("prev_close") or 0.0)
+                    raw_chg = q.get("day_chg_pct")
+                    pct = round(float(raw_chg), 2) if raw_chg is not None else (
+                        round((price / prev_close - 1.0) * 100.0, 2) if prev_close > 0 else None
+                    )
+                    amt = float(q.get("amount") or 0.0)
+                    out[code] = {
+                        "price": price,
+                        "change_pct": pct,
+                        "amount_yi": round(amt / 1e8, 2) if amt > 0 else None,
+                        "turnover_pct": None,
+                        "live_shares": None,
+                        "live_scale": None,
+                    }
+        except Exception:
+            pass
     return out
 
 

@@ -119,7 +119,7 @@ async function fetchEtfs(silent = false) {
   else refreshing.value = true
   error.value = ''
   try {
-    const data = await $fetch<EtfItem[]>('/api/etf/list', { timeout: 10000 })
+    const data = await $fetch<EtfItem[]>('/api/etf/list', { timeout: 30000, retry: 0 })
     if (Array.isArray(data)) {
       etfList.value = data
     }

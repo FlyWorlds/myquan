@@ -21,15 +21,19 @@ DEFAULT_CHAN_ETF_POOL: list[dict[str, str]] = [
     {"symbol": "sh513100", "code": "513100", "name": "纳指ETF"},
 ]
 
+ALL_MONITOR_PERIODS: tuple[str, ...] = ("intraday", "30m", "daily")
 MONITOR_PERIODS: tuple[str, str] = ("30m", "daily")
+ALL_SIGNAL_TYPES: tuple[str, ...] = ("buy1", "buy2", "buy3", "sell1", "sell2", "sell3")
 POOL_DOC_KEY = "chan_etf_pool"
 STATE_DOC_KEY = "chan_signal_alert_state"
+CONFIG_DOC_KEY = "chan_signal_push_config"
 _MAX_NOTIFIED_HISTORY = 500
 _MAX_RECENT_ALERTS = 30
 
 _STATE_LOCK = threading.RLock()
 _POOL_CACHE: list[dict[str, str]] | None = None
 _STATE_CACHE: dict[str, Any] | None = None
+_CONFIG_CACHE: dict[str, list[str]] | None = None
 
 
 def _now_str() -> str:
@@ -44,32 +48,34 @@ def _period_label(period: str) -> str:
     return "日线" if period == "daily" else "30分钟" if period == "30m" else "5分钟"
 
 
-def normalize_chan_pool(items: Any) -> list[dict[str, str]]:
-    """Normalize user ETF pool entries, keeping order and deduplicating by symbol."""
+def normalize_chan_pool(items: Any) -> list[dict[str, Any]]:
+    """Normalize user ETF pool entries, keeping order, monitored flag, and deduplicating by symbol."""
     from strategy2_watch import parse_chan_symbol
 
     if not isinstance(items, list):
-        return [dict(item) for item in DEFAULT_CHAN_ETF_POOL]
-    out: list[dict[str, str]] = []
+        return [{**item, "monitored": True} for item in DEFAULT_CHAN_ETF_POOL]
+    out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for raw in items:
         if isinstance(raw, dict):
             query = str(raw.get("symbol") or raw.get("code") or raw.get("name") or "").strip()
             name_hint = str(raw.get("name") or "").strip()
+            monitored = True if raw.get("monitored") is None else bool(raw.get("monitored"))
         else:
             query = str(raw or "").strip()
             name_hint = ""
+            monitored = True
         if not query:
             continue
         symbol, _market, code = parse_chan_symbol(query)
         if not symbol or symbol in seen:
             continue
         seen.add(symbol)
-        out.append({"symbol": symbol, "code": code, "name": name_hint or code})
+        out.append({"symbol": symbol, "code": code, "name": name_hint or code, "monitored": monitored})
     return out
 
 
-def load_chan_pool() -> tuple[list[dict[str, str]], bool]:
+def load_chan_pool() -> tuple[list[dict[str, Any]], bool]:
     """Return (pool, from_default) from runtime_documents or in-memory fallback."""
     global _POOL_CACHE
     with _STATE_LOCK:
@@ -87,17 +93,34 @@ def load_chan_pool() -> tuple[list[dict[str, str]], bool]:
                 pass
         if _POOL_CACHE:
             return [dict(x) for x in _POOL_CACHE], False
-        return [dict(x) for x in DEFAULT_CHAN_ETF_POOL], True
+        return [{**item, "monitored": True} for item in DEFAULT_CHAN_ETF_POOL], True
 
 
-def save_chan_pool(items: Any) -> list[dict[str, str]]:
+def save_chan_pool(items: Any) -> list[dict[str, Any]]:
     """Persist normalized ETF pool and wake the background monitor."""
     global _POOL_CACHE
+    prev_pool, _ = load_chan_pool()
+    prev_monitored = {x["symbol"]: bool(x.get("monitored", True)) for x in prev_pool}
     normalized = normalize_chan_pool(items)
     if not normalized:
         raise ValueError("关注持仓池不能为空")
     with _STATE_LOCK:
         _POOL_CACHE = normalized
+        re_enabled = [
+            x["symbol"]
+            for x in normalized
+            if bool(x.get("monitored", True)) and prev_monitored.get(x["symbol"]) is False
+        ]
+        if re_enabled:
+            state = _load_alert_state()
+            baselines = state.get("baselines") or {}
+            dirty = False
+            for sym in re_enabled:
+                for p in ALL_MONITOR_PERIODS:
+                    if baselines.pop(f"{sym}|{p}", None) is not None:
+                        dirty = True
+            if dirty:
+                _save_alert_state(state)
         if _database_documents():
             from runtime_documents import write_merging
 
@@ -151,6 +174,117 @@ def _save_alert_state(state: dict[str, Any]) -> None:
                 write_merging(STATE_DOC_KEY, state)
             except Exception as exc:
                 print(f"[{_now_str()}] [CHAN_MONITOR] 保存状态失败: {exc}")
+
+
+_PERIOD_ALIASES = {
+    "intraday": "intraday",
+    "5m": "intraday",
+    "m5": "intraday",
+    "5分钟": "intraday",
+    "30m": "30m",
+    "m30": "30m",
+    "30分钟": "30m",
+    "daily": "daily",
+    "1d": "daily",
+    "day": "daily",
+    "日k": "daily",
+    "日线": "daily",
+}
+
+_SIGNAL_ALIASES: dict[str, tuple[str, ...]] = {
+    "buy1": ("buy1",),
+    "1买": ("buy1",),
+    "买1": ("buy1",),
+    "buy2": ("buy2",),
+    "2买": ("buy2",),
+    "买2": ("buy2",),
+    "buy3": ("buy3",),
+    "3买": ("buy3",),
+    "买3": ("buy3",),
+    "sell1": ("sell1",),
+    "1卖": ("sell1",),
+    "卖1": ("sell1",),
+    "sell2": ("sell2",),
+    "2卖": ("sell2",),
+    "卖2": ("sell2",),
+    "sell3": ("sell3",),
+    "3卖": ("sell3",),
+    "卖3": ("sell3",),
+    "buy": ("buy1", "buy2", "buy3"),
+    "买点": ("buy1", "buy2", "buy3"),
+    "sell": ("sell1", "sell2", "sell3"),
+    "卖点": ("sell1", "sell2", "sell3"),
+}
+
+
+def normalize_monitor_config(cfg: Any) -> dict[str, list[str]]:
+    """Normalize multi-select period and signal_type WeChat push settings."""
+    raw = cfg if isinstance(cfg, dict) else {}
+    raw_periods = raw.get("periods")
+    period_set: set[str] = set()
+    if isinstance(raw_periods, list):
+        for item in raw_periods:
+            mapped = _PERIOD_ALIASES.get(str(item or "").strip().lower())
+            if mapped:
+                period_set.add(mapped)
+    periods = [p for p in ALL_MONITOR_PERIODS if p in period_set]
+    if not periods:
+        periods = list(MONITOR_PERIODS)
+
+    raw_types = raw.get("signal_types")
+    if isinstance(raw_types, list):
+        type_set: set[str] = set()
+        for item in raw_types:
+            for sig in _SIGNAL_ALIASES.get(str(item or "").strip().lower(), ()):
+                type_set.add(sig)
+        signal_types = [s for s in ALL_SIGNAL_TYPES if s in type_set]
+    else:
+        signal_types = list(ALL_SIGNAL_TYPES)
+
+    return {"periods": periods, "signal_types": signal_types}
+
+
+def load_monitor_config() -> dict[str, list[str]]:
+    """Load persisted multi-select push config from runtime_documents or cache."""
+    global _CONFIG_CACHE
+    with _STATE_LOCK:
+        if _database_documents():
+            try:
+                from runtime_documents import read_document
+
+                rev, payload = read_document(CONFIG_DOC_KEY)
+                if rev > 0 and isinstance(payload, dict):
+                    norm = normalize_monitor_config(payload)
+                    _CONFIG_CACHE = norm
+                    return {"periods": list(norm["periods"]), "signal_types": list(norm["signal_types"])}
+            except Exception:
+                pass
+        if _CONFIG_CACHE is not None:
+            return {"periods": list(_CONFIG_CACHE["periods"]), "signal_types": list(_CONFIG_CACHE["signal_types"])}
+        return {"periods": list(MONITOR_PERIODS), "signal_types": list(ALL_SIGNAL_TYPES)}
+
+
+def save_monitor_config(cfg: Any) -> dict[str, list[str]]:
+    """Validate and persist multi-select push config, then wake background monitor."""
+    global _CONFIG_CACHE
+    raw = cfg if isinstance(cfg, dict) else {}
+    raw_periods = raw.get("periods")
+    if isinstance(raw_periods, list) and not raw_periods:
+        raise ValueError("至少选择一个推送周期（5分钟 / 30分钟 / 日K）")
+    norm = normalize_monitor_config(raw)
+    if isinstance(raw_periods, list):
+        mapped_valid = any(_PERIOD_ALIASES.get(str(x or "").strip().lower()) for x in raw_periods)
+        if not mapped_valid:
+            raise ValueError("推送周期无效，仅支持 5分钟(intraday)、30分钟(30m)、日K(daily)")
+    with _STATE_LOCK:
+        _CONFIG_CACHE = norm
+        if _database_documents():
+            from runtime_documents import write_merging
+
+            write_merging(CONFIG_DOC_KEY, {**norm, "updated_at": _now_str()})
+    if _MONITOR_SINGLETON is not None:
+        _MONITOR_SINGLETON.wake()
+    return {"periods": list(norm["periods"]), "signal_types": list(norm["signal_types"])}
 
 
 def marker_signature(marker: dict[str, Any] | None) -> str:
@@ -280,12 +414,16 @@ class ChanSignalMonitor:
         with self._scan_lock:
             t0 = time.perf_counter()
             pool, _ = load_chan_pool()
+            cfg = load_monitor_config()
+            active_periods = cfg["periods"]
+            allowed_types = set(cfg["signal_types"])
             state = _load_alert_state()
             baselines: dict[str, str] = state["baselines"]
             notified: dict[str, str] = state["notified"]
             recent_alerts: list[dict[str, Any]] = state["recent_alerts"]
 
-            tasks = [(item["symbol"], period, item) for item in pool for period in MONITOR_PERIODS]
+            monitored_pool = [item for item in pool if bool(item.get("monitored", True))]
+            tasks = [(item["symbol"], period, item) for item in monitored_pool for period in active_periods]
             results: dict[tuple[str, str], dict[str, Any]] = {}
             with ThreadPoolExecutor(max_workers=4) as executor:
                 futures = {
@@ -305,13 +443,13 @@ class ChanSignalMonitor:
             now_str = _now_str()
             snapshots: dict[str, dict[str, Any]] = {}
 
-            for item in pool:
+            for item in monitored_pool:
                 sym = item["symbol"]
                 entry = snapshots.setdefault(
                     sym,
                     {"symbol": sym, "code": item["code"], "name": item["name"], "periods": {}},
                 )
-                for period in MONITOR_PERIODS:
+                for period in active_periods:
                     data = results.get((sym, period))
                     if not data:
                         continue
@@ -337,6 +475,10 @@ class ChanSignalMonitor:
                     baselines[key] = sig
                     state_dirty = True
                     if sig == "none" or not isinstance(marker, dict):
+                        continue
+
+                    marker_type = str(marker.get("type") or "").strip()
+                    if marker_type not in allowed_types:
                         continue
 
                     notify_key = f"{sym}|{period}|{sig}"
@@ -390,6 +532,7 @@ class ChanSignalMonitor:
 
     def status(self) -> dict[str, Any]:
         pool, from_default = load_chan_pool()
+        cfg = load_monitor_config()
         state = _load_alert_state()
         wechat_health = {}
         try:
@@ -401,10 +544,14 @@ class ChanSignalMonitor:
             wechat_enabled = False
         return {
             "running": self._thread is not None and self._thread.is_alive() and not self.stop.is_set(),
-            "periods": list(MONITOR_PERIODS),
+            "periods": list(cfg["periods"]),
+            "signal_types": list(cfg["signal_types"]),
+            "available_periods": list(ALL_MONITOR_PERIODS),
+            "available_signal_types": list(ALL_SIGNAL_TYPES),
             "interval_sec": self.interval_sec,
             "in_trading_window": in_chan_monitor_window(),
             "pool_size": len(pool),
+            "monitored_count": sum(1 for item in pool if bool(item.get("monitored", True))),
             "pool": pool,
             "from_default_pool": from_default,
             "last_scan_at": self.last_scan_at,
@@ -419,7 +566,7 @@ class ChanSignalMonitor:
     def send_test_push(self, symbol: str | None = None, period: str = "daily") -> tuple[bool, str]:
         pool, _ = load_chan_pool()
         target = symbol or (pool[0]["symbol"] if pool else "sh512480")
-        use_period = period if period in MONITOR_PERIODS else "daily"
+        use_period = period if period in ALL_MONITOR_PERIODS else "daily"
         data = self._fetch_one(target, use_period)
         if not isinstance(data, dict) or data.get("error"):
             return False, str((data or {}).get("error") or "无法获取行情")
@@ -435,8 +582,9 @@ class ChanSignalMonitor:
         return bool(ok), "已加入微信发送队列" if ok else "微信推送未启用（--no-wechat 或配置关闭）"
 
     def _run_loop(self) -> None:
+        cfg = load_monitor_config()
         self.log(
-            f"[{_now_str()}] [CHAN_MONITOR] 启动 ETF 缠论监听（周期: 30m + daily，间隔: {self.interval_sec:.0f}s）"
+            f"[{_now_str()}] [CHAN_MONITOR] 启动 ETF 缠论监听（周期: {'+'.join(cfg['periods'])}，信号: {len(cfg['signal_types'])}类，间隔: {self.interval_sec:.0f}s）"
         )
         try:
             # 启动先做一次基线播种，避免把历史买卖点当新信号群发

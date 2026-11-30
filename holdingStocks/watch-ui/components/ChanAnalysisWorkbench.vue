@@ -9,6 +9,7 @@ interface StockItem {
   name: string
   last_price?: number
   change_pct?: number
+  monitored?: boolean
 }
 
 interface DrawingItem {
@@ -75,10 +76,14 @@ const errorMsg = ref('')
 // 定时刷新与新信号提醒状态
 const REFRESH_STORAGE_KEY = 'chan_etf_auto_refresh_sec'
 const NOTIFY_STORAGE_KEY = 'chan_etf_desktop_notify'
+const LAYERS_STORAGE_KEY = 'chan_auto_draw_layers'
 const autoRefreshSec = ref<number>(15)
 const countdownSec = ref<number>(15)
 const lastUpdatedAt = ref<string>('')
 const desktopNotifyEnabled = ref(false)
+const showBiLayer = ref(true)
+const showZsLayer = ref(true)
+const showSignalLayer = ref(true)
 const signalAlert = ref<{
   symbol: string
   name: string
@@ -112,9 +117,31 @@ const currentStock = computed(() => {
 // 标的价格显示精度：ETF 基金自动保留 3 位小数，普通股票保留 2 位小数
 const pricePrecision = computed(() => priceDigits(currentSymbol.value, currentStock.value?.name))
 
-// 微信监听状态
+// 微信监听状态与多选推送配置
 const monitorStatus = ref<any>(null)
 const testPushMsg = ref('')
+const PUSH_PERIOD_OPTIONS = [
+  { key: 'intraday', label: '5分钟', short: '5m' },
+  { key: '30m', label: '30分钟', short: '30m' },
+  { key: 'daily', label: '日K', short: '日K' },
+] as const
+const PUSH_SIGNAL_OPTIONS = [
+  { key: 'buy1', label: '1买', side: 'buy' },
+  { key: 'buy2', label: '2买', side: 'buy' },
+  { key: 'buy3', label: '3买', side: 'buy' },
+  { key: 'sell1', label: '1卖', side: 'sell' },
+  { key: 'sell2', label: '2卖', side: 'sell' },
+  { key: 'sell3', label: '3卖', side: 'sell' },
+] as const
+const pushPeriods = ref<string[]>(['30m', 'daily'])
+const pushSignalTypes = ref<string[]>(['buy1', 'buy2', 'buy3', 'sell1', 'sell2', 'sell3'])
+const pushConfigSaving = ref(false)
+const pushConfigMsg = ref('')
+
+const pushPeriodsLabel = computed(() => {
+  const active = PUSH_PERIOD_OPTIONS.filter((o) => pushPeriods.value.includes(o.key)).map((o) => o.short)
+  return active.length ? active.join('+') : '30m+日K'
+})
 
 // 初始化与持久化 ETF 池
 function initStockPool() {
@@ -194,16 +221,48 @@ async function syncPoolWithBackend() {
 
 async function pushPoolToBackend(pool: StockItem[]) {
   try {
-    await fetch('/api/strategy2/chan-pool', {
+    const resp = await fetch('/api/strategy2/chan-pool', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        pool: pool.map((s) => ({ symbol: s.symbol, code: s.code, name: s.name })),
+        pool: pool.map((s) => ({
+          symbol: s.symbol,
+          code: s.code,
+          name: s.name,
+          monitored: s.monitored !== false,
+        })),
       }),
     })
+    const data = await resp.json()
+    if (data?.status === 'ok' && monitorStatus.value) {
+      const monitoredCount = pool.filter((s) => s.monitored !== false).length
+      monitorStatus.value = {
+        ...monitorStatus.value,
+        pool_size: pool.length,
+        monitored_count: monitoredCount,
+      }
+    }
   } catch {
     /* ignore */
   }
+}
+
+const isCurrentMonitored = computed(() => currentStock.value?.monitored !== false)
+
+function toggleCurrentStockMonitored() {
+  const nextVal = !isCurrentMonitored.value
+  const idx = stockPool.value.findIndex((s) => s.symbol === currentSymbol.value)
+  if (idx >= 0) {
+    stockPool.value[idx] = { ...stockPool.value[idx], monitored: nextVal }
+  } else {
+    stockPool.value.unshift({
+      symbol: currentSymbol.value,
+      code: currentStock.value.code,
+      name: currentStock.value.name,
+      monitored: nextVal,
+    })
+  }
+  saveStockPool()
 }
 
 async function fetchMonitorStatus() {
@@ -212,10 +271,99 @@ async function fetchMonitorStatus() {
     const data = await resp.json()
     if (data?.status === 'ok') {
       monitorStatus.value = data
+      if (Array.isArray(data.periods) && data.periods.length && !pushConfigSaving.value) {
+        pushPeriods.value = data.periods
+      }
+      if (Array.isArray(data.signal_types) && !pushConfigSaving.value) {
+        pushSignalTypes.value = data.signal_types
+      }
     }
   } catch {
     /* ignore */
   }
+}
+
+async function savePushConfig() {
+  pushConfigSaving.value = true
+  pushConfigMsg.value = '保存中…'
+  if (import.meta.client) {
+    try {
+      localStorage.setItem(
+        'chan_signal_push_config',
+        JSON.stringify({ periods: pushPeriods.value, signal_types: pushSignalTypes.value }),
+      )
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    const resp = await fetch('/api/strategy2/chan-monitor/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        periods: pushPeriods.value,
+        signal_types: pushSignalTypes.value,
+      }),
+    })
+    const data = await resp.json()
+    if (data?.status === 'ok') {
+      pushPeriods.value = data.periods || pushPeriods.value
+      pushSignalTypes.value = data.signal_types || pushSignalTypes.value
+      pushConfigMsg.value = '已保存'
+      if (monitorStatus.value) {
+        monitorStatus.value = {
+          ...monitorStatus.value,
+          periods: pushPeriods.value,
+          signal_types: pushSignalTypes.value,
+        }
+      }
+    } else {
+      pushConfigMsg.value = data?.error || '保存失败'
+    }
+  } catch {
+    pushConfigMsg.value = '保存失败'
+  } finally {
+    pushConfigSaving.value = false
+    setTimeout(() => {
+      pushConfigMsg.value = ''
+    }, 2500)
+  }
+}
+
+function togglePushPeriod(periodKey: string) {
+  const exists = pushPeriods.value.includes(periodKey)
+  if (exists && pushPeriods.value.length <= 1) {
+    pushConfigMsg.value = '至少保留 1 个周期'
+    setTimeout(() => {
+      pushConfigMsg.value = ''
+    }, 2000)
+    return
+  }
+  const next = exists
+    ? pushPeriods.value.filter((p) => p !== periodKey)
+    : PUSH_PERIOD_OPTIONS.map((o) => o.key).filter((k) => k === periodKey || pushPeriods.value.includes(k))
+  pushPeriods.value = next
+  void savePushConfig()
+}
+
+function togglePushSignal(signalKey: string) {
+  const exists = pushSignalTypes.value.includes(signalKey)
+  const next = exists
+    ? pushSignalTypes.value.filter((s) => s !== signalKey)
+    : PUSH_SIGNAL_OPTIONS.map((o) => o.key).filter((k) => k === signalKey || pushSignalTypes.value.includes(k))
+  pushSignalTypes.value = next
+  void savePushConfig()
+}
+
+function selectSignalPreset(preset: 'all' | 'buy' | 'sell') {
+  if (preset === 'all') {
+    pushSignalTypes.value = PUSH_SIGNAL_OPTIONS.map((o) => o.key)
+  } else if (preset === 'buy') {
+    pushSignalTypes.value = ['buy1', 'buy2', 'buy3']
+  } else {
+    pushSignalTypes.value = ['sell1', 'sell2', 'sell3']
+  }
+  void savePushConfig()
 }
 
 async function sendTestWechatSignal() {
@@ -226,7 +374,7 @@ async function sendTestWechatSignal() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         symbol: currentSymbol.value,
-        period: currentPeriod.value === '30m' ? '30m' : 'daily',
+        period: currentPeriod.value,
       }),
     })
     const data = await resp.json()
@@ -386,8 +534,15 @@ function initRefreshSettings() {
   if (!import.meta.client) return
   try {
     const savedSec = Number(localStorage.getItem(REFRESH_STORAGE_KEY))
-    if ([0, 15, 30, 60].includes(savedSec)) {
+    if ([0, 5, 15, 30, 60].includes(savedSec)) {
       autoRefreshSec.value = savedSec
+    }
+    const rawLayers = localStorage.getItem(LAYERS_STORAGE_KEY)
+    if (rawLayers) {
+      const parsed = JSON.parse(rawLayers)
+      if (typeof parsed?.bi === 'boolean') showBiLayer.value = parsed.bi
+      if (typeof parsed?.zs === 'boolean') showZsLayer.value = parsed.zs
+      if (typeof parsed?.signal === 'boolean') showSignalLayer.value = parsed.signal
     }
     desktopNotifyEnabled.value =
       localStorage.getItem(NOTIFY_STORAGE_KEY) === '1' &&
@@ -397,6 +552,27 @@ function initRefreshSettings() {
     /* ignore */
   }
   countdownSec.value = autoRefreshSec.value
+}
+
+function toggleAutoLayer(layer: 'bi' | 'zs' | 'signal') {
+  if (layer === 'bi') showBiLayer.value = !showBiLayer.value
+  else if (layer === 'zs') showZsLayer.value = !showZsLayer.value
+  else showSignalLayer.value = !showSignalLayer.value
+  if (import.meta.client) {
+    try {
+      localStorage.setItem(
+        LAYERS_STORAGE_KEY,
+        JSON.stringify({
+          bi: showBiLayer.value,
+          zs: showZsLayer.value,
+          signal: showSignalLayer.value,
+        }),
+      )
+    } catch {
+      /* ignore */
+    }
+  }
+  renderChart({ preserveZoom: true })
 }
 
 function setAutoRefreshSec(sec: number) {
@@ -1124,16 +1300,24 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
     })
   }
 
-  // 合并全部图层
-  const allMarkLines = [...biMarkLines, ...levelMarkLines, ...userMarkLines]
-  const allMarkPoints = [...chanMarkPoints, ...userMarkPoints]
+  // 合并全部图层（按用户勾选开关实时绘制 笔 / 中枢 / 信号）
+  const allMarkLines = [...(showBiLayer.value ? biMarkLines : []), ...levelMarkLines, ...userMarkLines]
+  const allMarkPoints = [...(showSignalLayer.value ? chanMarkPoints : []), ...userMarkPoints]
 
   const totalPoints = allDates.length
   const minValueSpan = Math.max(1, Math.min(totalPoints - 1, MIN_VISIBLE_BARS - 1))
   // 视窗宽度默认展示最近 70 根真实 K 线 + 12 根未来空白（K线离右边 100-200PX，右侧留出充足空白空隙）
   const visibleCount = Math.min(totalPoints, 70 + RIGHT_OFFSET_COUNT)
   const defaultZoomStart = Math.max(0, 100 - (visibleCount / Math.max(totalPoints, 1)) * 100)
-  const [zoomStart, zoomEnd] = clampZoomWindow(preservedStart ?? defaultZoomStart, preservedEnd ?? 100)
+  // 若当前视窗正停留在最新右端，新K线/中枢到来时保持贴齐右侧
+  let rawStart = preservedStart ?? defaultZoomStart
+  let rawEnd = preservedEnd ?? 100
+  if (preservedStart !== null && preservedEnd !== null && preservedEnd >= 99.5) {
+    const span = Math.max(1, preservedEnd - preservedStart)
+    rawEnd = 100
+    rawStart = Math.max(0, 100 - span)
+  }
+  const [zoomStart, zoomEnd] = clampZoomWindow(rawStart, rawEnd)
 
   const option: echarts.EChartsOption = {
     backgroundColor: 'transparent',
@@ -1332,7 +1516,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
           data: allMarkLines,
         },
         markArea: {
-          data: zsMarkAreas,
+          data: showZsLayer.value ? zsMarkAreas : [],
         },
         markPoint: {
           data: allMarkPoints,
@@ -1528,6 +1712,11 @@ onBeforeUnmount(() => {
             "
             @click="selectStock(stk.symbol)"
           >
+            <span
+              class="inline-block h-1.5 w-1.5 rounded-full shrink-0"
+              :class="stk.monitored === false ? 'bg-ui-text-3/40' : 'bg-emerald-400'"
+              :title="stk.monitored === false ? '未开启微信信号监听' : '已开启微信信号监听'"
+            />
             <span>{{ stk.name }}</span>
             <span class="text-[11px] opacity-75 font-mono">{{ stk.code }}</span>
             <span
@@ -1609,15 +1798,32 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex flex-wrap items-center gap-2.5 text-xs text-ui-text-3">
-          <div class="flex items-center gap-1.5">
+          <div class="flex items-center gap-2">
             <span>当前分析:</span>
             <span class="font-bold text-ui-text text-sm">{{ currentStock.name }} ({{ currentStock.code }})</span>
+            <label
+              class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] cursor-pointer transition-colors select-none"
+              :class="
+                isCurrentMonitored
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 font-medium'
+                  : 'border-ui-hairline bg-ui-surface-2 text-ui-text-3 hover:text-ui-text'
+              "
+              title="勾选后，后台将监听当前标的的缠论买卖点并推送微信；取消勾选则仅看图不推送"
+            >
+              <input
+                type="checkbox"
+                class="h-3 w-3 accent-emerald-500 cursor-pointer"
+                :checked="isCurrentMonitored"
+                @change="toggleCurrentStockMonitored"
+              >
+              <span>{{ isCurrentMonitored ? '监听信号' : '未监听' }}</span>
+            </label>
           </div>
 
           <div class="flex items-center gap-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1">
-            <span class="text-[11px]">自动刷新:</span>
+            <span class="text-[11px]">自动重绘:</span>
             <button
-              v-for="sec in [15, 30, 60, 0]"
+              v-for="sec in [5, 15, 30, 60, 0]"
               :key="sec"
               type="button"
               class="rounded px-1.5 py-0.5 text-[11px] font-mono transition-colors"
@@ -1626,7 +1832,7 @@ onBeforeUnmount(() => {
                   ? 'bg-accent text-white font-semibold'
                   : 'text-ui-text-2 hover:text-ui-text'
               "
-              :title="sec === 0 ? '关闭定时刷新' : `每 ${sec} 秒静默拉取最新K线与信号`"
+              :title="sec === 0 ? '关闭自动重绘' : `每 ${sec} 秒自动更新K线、笔、中枢与买卖点信号`"
               @click="setAutoRefreshSec(sec)"
             >
               {{ sec === 0 ? '关' : `${sec}s` }}
@@ -1634,10 +1840,26 @@ onBeforeUnmount(() => {
             <span
               v-if="autoRefreshSec > 0"
               class="ml-0.5 font-mono text-[11px] text-accent"
-              title="距离下次自动刷新倒计时"
+              title="距离下次自动重绘倒计时"
             >
-              {{ refreshing ? '同步中' : `${countdownSec}s` }}
+              {{ refreshing ? '重绘中' : `${countdownSec}s` }}
             </span>
+          </div>
+
+          <div class="flex items-center gap-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1">
+            <span class="text-[11px]">自动绘制:</span>
+            <label class="inline-flex items-center gap-1 cursor-pointer select-none text-[11px]" :class="showBiLayer ? 'text-ui-text' : 'text-ui-text-3'">
+              <input type="checkbox" class="h-3 w-3 accent-accent cursor-pointer" :checked="showBiLayer" @change="toggleAutoLayer('bi')">
+              <span>笔</span>
+            </label>
+            <label class="inline-flex items-center gap-1 cursor-pointer select-none text-[11px]" :class="showZsLayer ? 'text-ui-text' : 'text-ui-text-3'">
+              <input type="checkbox" class="h-3 w-3 accent-accent cursor-pointer" :checked="showZsLayer" @change="toggleAutoLayer('zs')">
+              <span>中枢</span>
+            </label>
+            <label class="inline-flex items-center gap-1 cursor-pointer select-none text-[11px]" :class="showSignalLayer ? 'text-ui-text' : 'text-ui-text-3'">
+              <input type="checkbox" class="h-3 w-3 accent-accent cursor-pointer" :checked="showSignalLayer" @change="toggleAutoLayer('signal')">
+              <span>信号</span>
+            </label>
           </div>
 
           <button
@@ -1682,14 +1904,14 @@ onBeforeUnmount(() => {
             :title="
               monitorStatus.wechat_health?.session_invalid
                 ? '微信会话过期，请给微信机器人发一条消息以刷新会话后自动恢复推送'
-                : `后台监听关注持仓池(${monitorStatus.pool_size || 0}只) 30分钟+日线 缠论买卖点`
+                : `后台监听已勾选标的(${monitorStatus.monitored_count ?? monitorStatus.pool_size ?? 0}/${monitorStatus.pool_size || 0}只) ${pushPeriodsLabel} 缠论买卖点`
             "
           >
             <span>{{
               monitorStatus.wechat_health?.session_invalid
                 ? '⚠️ 微信待发声刷新'
                 : monitorStatus.running && monitorStatus.wechat_enabled
-                ? `📡 微信监听 30m+日K (${monitorStatus.pool_size || 0}只)`
+                ? `📡 微信监听 ${pushPeriodsLabel} (${monitorStatus.monitored_count ?? monitorStatus.pool_size ?? 0}/${monitorStatus.pool_size || 0}只)`
                 : '📡 监听未开启微信'
             }}</span>
           </span>
@@ -1702,6 +1924,79 @@ onBeforeUnmount(() => {
           >
             {{ testPushMsg || '测试微信' }}
           </button>
+        </div>
+
+        <!-- 微信推送周期与买卖点类型多选配置 -->
+        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2/60 px-2.5 py-1.5 text-[11px]">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-ui-text-3 font-medium">微信推送周期(多选):</span>
+            <label
+              v-for="opt in PUSH_PERIOD_OPTIONS"
+              :key="opt.key"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 cursor-pointer border transition-colors select-none"
+              :class="
+                pushPeriods.includes(opt.key)
+                  ? 'border-accent/60 bg-accent/15 text-accent font-medium'
+                  : 'border-ui-hairline bg-ui-surface text-ui-text-3 hover:text-ui-text'
+              "
+            >
+              <input
+                type="checkbox"
+                class="h-3 w-3 accent-accent cursor-pointer"
+                :checked="pushPeriods.includes(opt.key)"
+                @change="togglePushPeriod(opt.key)"
+              >
+              <span>{{ opt.label }}</span>
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-ui-text-3 font-medium">买卖点(多选):</span>
+            <label
+              v-for="sig in PUSH_SIGNAL_OPTIONS"
+              :key="sig.key"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 cursor-pointer border transition-colors select-none"
+              :class="
+                pushSignalTypes.includes(sig.key)
+                  ? sig.side === 'buy'
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 font-medium'
+                    : 'border-rose-500/50 bg-rose-500/15 text-rose-300 font-medium'
+                  : 'border-ui-hairline bg-ui-surface text-ui-text-3 hover:text-ui-text'
+              "
+            >
+              <input
+                type="checkbox"
+                class="h-3 w-3 cursor-pointer"
+                :checked="pushSignalTypes.includes(sig.key)"
+                @change="togglePushSignal(sig.key)"
+              >
+              <span>{{ sig.label }}</span>
+            </label>
+
+            <span class="mx-0.5 text-ui-hairline">|</span>
+            <button
+              type="button"
+              class="rounded px-1.5 py-0.5 text-[10px] text-ui-text-3 hover:text-emerald-300 hover:bg-emerald-500/10 transition-colors"
+              @click="selectSignalPreset('buy')"
+            >
+              只看买点
+            </button>
+            <button
+              type="button"
+              class="rounded px-1.5 py-0.5 text-[10px] text-ui-text-3 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
+              @click="selectSignalPreset('sell')"
+            >
+              只看卖点
+            </button>
+            <button
+              type="button"
+              class="rounded px-1.5 py-0.5 text-[10px] text-ui-text-3 hover:text-accent hover:bg-accent/10 transition-colors"
+              @click="selectSignalPreset('all')"
+            >
+              全选
+            </button>
+            <span v-if="pushConfigMsg" class="text-[10px] text-accent font-mono">{{ pushConfigMsg }}</span>
+          </div>
         </div>
       </div>
     </div>

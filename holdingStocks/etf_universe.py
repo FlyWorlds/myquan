@@ -9,6 +9,9 @@ from __future__ import annotations
 import json
 import re
 import urllib.request
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 
@@ -125,7 +128,26 @@ def is_etf_t0(code_or_symbol: str) -> bool:
     return False
 
 
+_QUOTE_LOCK = threading.Lock()
+_QUOTE_CACHE: list[dict[str, Any]] = []
+_QUOTE_CACHE_AT = 0.0
+_QUOTE_CACHE_TTL = 5.0
+
+
 def fetch_etf_batch_quotes() -> list[dict[str, Any]]:
+    """短时复用完整报价；同一时刻只刷新一次，不将失败报价缓存为零。"""
+    global _QUOTE_CACHE, _QUOTE_CACHE_AT
+    with _QUOTE_LOCK:
+        if _QUOTE_CACHE and time.monotonic() - _QUOTE_CACHE_AT < _QUOTE_CACHE_TTL:
+            return [dict(row) for row in _QUOTE_CACHE]
+        rows = _fetch_etf_batch_quotes()
+        if rows and all(row["last_price"] > 0 for row in rows):
+            _QUOTE_CACHE = [dict(row) for row in rows]
+            _QUOTE_CACHE_AT = time.monotonic()
+        return rows
+
+
+def _fetch_etf_batch_quotes() -> list[dict[str, Any]]:
     """批量从腾讯行情源拉取 ETF 最新报价（带 501/WAF 熔断与多域名备选）。"""
     try:
         from holdingStocks.market_http import fetch_qt_lines
@@ -135,10 +157,17 @@ def fetch_etf_batch_quotes() -> list[dict[str, Any]]:
     batch_size = 30
     quote_map: dict[str, dict[str, Any]] = {}
 
-    for i in range(0, len(symbols), batch_size):
-        chunk = symbols[i : i + batch_size]
+    def fetch_chunk(chunk: list[str]) -> str:
         try:
-            content = fetch_qt_lines(",".join(chunk), timeout=4.5)
+            return fetch_qt_lines(",".join(chunk), timeout=4.5)
+        except Exception:
+            return ""
+
+    chunks = [symbols[i : i + batch_size] for i in range(0, len(symbols), batch_size)]
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="etf-quotes") as executor:
+        contents = list(executor.map(fetch_chunk, chunks))
+    for content in contents:
+        try:
             for line in content.split(";"):
                 line = line.strip()
                 if not line or "~" not in line:
@@ -169,6 +198,42 @@ def fetch_etf_batch_quotes() -> list[dict[str, Any]]:
                     "change_pct": chg_pct,
                     "amount_wan": round(amount_wan, 1),
                     "turnover_pct": turnover_pct,
+                }
+        except Exception:
+            pass
+
+    missing_syms = [s for s in symbols if s not in quote_map or float(quote_map[s].get("last_price") or 0) <= 0]
+    if missing_syms:
+        try:
+            try:
+                from holdingStocks.quote_feed import fetch_sina_batch
+            except ImportError:
+                from quote_feed import fetch_sina_batch
+            sina_quotes = fetch_sina_batch(missing_syms, timeout=5)
+            for sym in missing_syms:
+                sq = sina_quotes.get(sym)
+                if not sq:
+                    continue
+                last_price = float(sq.get("last") or sq.get("price") or 0.0)
+                prev_close = float(sq.get("prev_close") or 0.0)
+                open_px = float(sq.get("open") or 0.0)
+                if last_price <= 0:
+                    continue
+                raw_chg = sq.get("day_chg_pct")
+                chg_pct = round(float(raw_chg), 2) if raw_chg is not None else (
+                    round(((last_price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
+                )
+                quote_map[sym] = {
+                    "name": str(sq.get("name") or sym),
+                    "code": sym[2:],
+                    "last_price": round(last_price, 3),
+                    "prev_close": round(prev_close, 3),
+                    "open": round(open_px, 3),
+                    "high": round(float(sq.get("high") or max(last_price, open_px)), 3),
+                    "low": round(float(sq.get("low") or (min(last_price, open_px) if open_px > 0 else last_price)), 3),
+                    "change_pct": chg_pct,
+                    "amount_wan": round(float(sq.get("amount") or 0.0) / 10000.0, 1),
+                    "turnover_pct": 0.0,
                 }
         except Exception:
             pass

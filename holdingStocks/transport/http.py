@@ -462,15 +462,37 @@ def build_watch_request_handler(
 
             if path == "/api/strategy2/chan-monitor/status":
                 try:
-                    from chan_signal_monitor import get_chan_signal_monitor
+                    from chan_signal_monitor import (
+                        ALL_MONITOR_PERIODS,
+                        ALL_SIGNAL_TYPES,
+                        get_chan_signal_monitor,
+                        load_monitor_config,
+                    )
 
                     mon = get_chan_signal_monitor()
                     if mon is None:
-                        self._send_json({"status": "ok", "running": False, "periods": ["30m", "daily"]})
+                        cfg = load_monitor_config()
+                        self._send_json({
+                            "status": "ok",
+                            "running": False,
+                            "periods": cfg["periods"],
+                            "signal_types": cfg["signal_types"],
+                            "available_periods": list(ALL_MONITOR_PERIODS),
+                            "available_signal_types": list(ALL_SIGNAL_TYPES),
+                        })
                     else:
                         self._send_json({"status": "ok", **mon.status()})
                 except Exception as exc:  # noqa: BLE001
                     self._send_json({"error": "chan monitor status unavailable", "detail": str(exc)}, status=500)
+                return
+
+            if path == "/api/strategy2/chan-monitor/config":
+                try:
+                    from chan_signal_monitor import load_monitor_config
+
+                    self._send_json({"status": "ok", **load_monitor_config()})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "chan monitor config unavailable", "detail": str(exc)}, status=500)
                 return
 
             if path == "/api/strategy38/payload":
@@ -835,6 +857,25 @@ def build_watch_request_handler(
                         period=str((payload or {}).get("period") or "daily"),
                     )
                     self._send_json({"status": "ok" if ok else "disabled", "ok": ok, "detail": detail})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": str(exc)}, status=500)
+                return
+
+            if self.path.split("?", 1)[0] == "/api/strategy2/chan-monitor/config":
+                if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self._send_json({"error": "禁止跨站写入"}, status=403)
+                    return
+                try:
+                    from chan_signal_monitor import save_monitor_config
+
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > 100_000:
+                        raise ValueError("Invalid payload size")
+                    payload = json.loads(self.rfile.read(length))
+                    saved = save_monitor_config(payload)
+                    self._send_json({"status": "ok", **saved})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                 except Exception as exc:  # noqa: BLE001
                     self._send_json({"error": str(exc)}, status=500)
                 return

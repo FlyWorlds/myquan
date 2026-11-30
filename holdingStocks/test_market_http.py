@@ -86,6 +86,86 @@ class TestMarketHttp(unittest.TestCase):
         self.assertIn("512480", txt)
         self.assertIn("0.766", txt)
 
+    def test_daily_falls_back_to_web_ifzq_when_proxy_and_em_fail(self) -> None:
+        calls: list[str] = []
+
+        def _fake_get(url: str, headers=None, timeout=8.0):
+            calls.append(url)
+            if "proxy.finance.qq.com" in url:
+                return _FakeResp(501, "WAF 501")
+            if "push2his.eastmoney.com" in url:
+                raise TimeoutError("Read timed out")
+            if "web.ifzq.gtimg.cn" in url:
+                return _FakeResp(
+                    200,
+                    json.dumps({
+                        "code": 0,
+                        "data": {
+                            "sh510300": {
+                                "qfqday": [
+                                    ["2026-11-26", "4.01", "4.05", "4.06", "4.00", "10000"],
+                                    ["2026-11-27", "4.05", "4.10", "4.12", "4.04", "15000"],
+                                ]
+                            }
+                        },
+                    }),
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(mh._session(), "get", side_effect=_fake_get):
+            rows = mh.fetch_kline_rows("sh510300", "daily", count=10, start_date="2026-11-01")
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["close"], 4.10)
+        self.assertTrue(any("web.ifzq.gtimg.cn" in u for u in calls))
+
+    def test_minute_falls_back_to_sina_and_trips_repeated_timeout(self) -> None:
+        em_calls: list[str] = []
+
+        def _fake_get(url: str, headers=None, timeout=8.0):
+            if "gtimg.cn" in url or "proxy.finance.qq.com" in url:
+                return _FakeResp(501, "WAF 501")
+            if "push2his.eastmoney.com" in url:
+                em_calls.append(url)
+                raise TimeoutError("Read timed out")
+            if "quotes.sina.cn" in url:
+                return _FakeResp(
+                    200,
+                    json.dumps([
+                        {
+                            "day": "2026-11-27 14:30:00",
+                            "open": "4.080",
+                            "high": "4.110",
+                            "low": "4.075",
+                            "close": "4.100",
+                            "volume": "500000",
+                        },
+                        {
+                            "day": "2026-11-27 15:00:00",
+                            "open": "4.100",
+                            "high": "4.120",
+                            "low": "4.095",
+                            "close": "4.115",
+                            "volume": "600000",
+                        },
+                    ]),
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(mh._session(), "get", side_effect=_fake_get):
+            rows1 = mh.fetch_kline_rows("sh510300", "30m", count=10)
+            rows2 = mh.fetch_kline_rows("sh510500", "30m", count=10)
+            rows3 = mh.fetch_kline_rows("sh512480", "30m", count=10)
+
+        self.assertEqual(len(rows1), 2)
+        self.assertEqual(rows1[-1]["date"], "2026-11-27 15:00")
+        self.assertAlmostEqual(rows1[-1]["close"], 4.115)
+        self.assertEqual(len(rows2), 2)
+        self.assertEqual(len(rows3), 2)
+        # push2his.eastmoney.com should trip after 2 consecutive timeouts and be skipped on the 3rd call
+        self.assertEqual(len(em_calls), 2)
+        self.assertTrue(mh.get_host_health()["hosts"]["push2his.eastmoney.com"]["tripped"])
+
 
 if __name__ == "__main__":
     unittest.main()

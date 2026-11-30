@@ -1089,24 +1089,65 @@ def fetch_tx_quote_summary(symbol: str) -> dict[str, Any]:
             prev_close = float(parts[4]) if len(parts) > 4 and parts[4] else 0.0
             open_px = float(parts[5]) if len(parts) > 5 and parts[5] else 0.0
             vol = float(parts[6]) if len(parts) > 6 and parts[6] else 0.0
+            raw_ts = str(parts[30] if len(parts) > 30 else "").strip()
+            session = f"{raw_ts[:4]}-{raw_ts[4:6]}-{raw_ts[6:8]}" if len(raw_ts) >= 8 and raw_ts[:8].isdigit() else ""
             chg_pct = float(parts[32]) if len(parts) > 32 and parts[32] else 0.0
             high_px = float(parts[33]) if len(parts) > 33 and parts[33] else 0.0
             low_px = float(parts[34]) if len(parts) > 34 and parts[34] else 0.0
             turnover = float(parts[37]) if len(parts) > 37 and parts[37] else 0.0
+            if last_price > 0:
+                return {
+                    "symbol": symbol,
+                    "name": name,
+                    "code": code,
+                    "digits": digits,
+                    "is_etf": digits == 3,
+                    "session": session,
+                    "last_price": round(last_price, digits),
+                    "change_pct": chg_pct,
+                    "open": round(open_px, digits),
+                    "high": round(high_px, digits),
+                    "low": round(low_px, digits),
+                    "prev_close": round(prev_close, digits),
+                    "volume": vol,
+                    "turnover": turnover,
+                }
+    except Exception:
+        pass
+    try:
+        try:
+            from holdingStocks.quote_feed import fetch_sina_batch
+        except ImportError:
+            from quote_feed import fetch_sina_batch
+        sq = fetch_sina_batch([symbol], timeout=5).get(symbol.lower())
+        if sq and float(sq.get("last") or 0.0) > 0:
+            name = str(sq.get("name") or symbol)
+            code = symbol[2:] if len(symbol) > 2 else symbol
+            digits = 3 if is_etf_code(code, name) else 2
+            last_price = float(sq["last"])
+            prev_close = float(sq.get("prev_close") or 0.0)
+            open_px = float(sq.get("open") or last_price)
+            high_px = float(sq.get("high") or max(last_price, open_px))
+            low_px = float(sq.get("low") or min(last_price, open_px))
+            raw_chg = sq.get("day_chg_pct")
+            chg_pct = round(float(raw_chg), 2) if raw_chg is not None else (
+                round(((last_price - prev_close) / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
+            )
             return {
                 "symbol": symbol,
                 "name": name,
                 "code": code,
                 "digits": digits,
                 "is_etf": digits == 3,
+                "session": str(sq.get("session") or ""),
                 "last_price": round(last_price, digits),
                 "change_pct": chg_pct,
                 "open": round(open_px, digits),
                 "high": round(high_px, digits),
                 "low": round(low_px, digits),
                 "prev_close": round(prev_close, digits),
-                "volume": vol,
-                "turnover": turnover,
+                "volume": float(sq.get("volume") or 0.0) / 100.0,
+                "turnover": round(float(sq.get("amount") or 0.0) / 10000.0, 2),
             }
     except Exception:
         pass
@@ -1122,10 +1163,37 @@ def fetch_tx_quote_summary(symbol: str) -> dict[str, Any]:
     }
 
 
-def fetch_chan_kline(symbol: str, period: str = "daily") -> pd.DataFrame:
-    """按周期获取K线数据（抗 501/WAF 熔断 + 腾讯/东财多源自动切换）。"""
+def fetch_chan_kline(
+    symbol: str,
+    period: str = "daily",
+    *,
+    quote: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """按周期获取K线数据（抗 501/WAF 熔断 + 腾讯/东财/新浪多源自动切换，含今日实时日K合成）。"""
     if period == "daily":
         rows = fetch_kline_rows(symbol, "daily", count=640, start_date="2024-01-01")
+        today_str = pd.Timestamp.now().strftime("%Y-%m-%d")
+        latest_date = max((str(r.get("date") or "")[:10] for r in rows), default="")
+        if rows and latest_date < today_str:
+            q = quote if (quote and float(quote.get("last_price") or 0.0) > 0) else fetch_tx_quote_summary(symbol)
+            if (
+                q.get("session") == today_str
+                and float(q.get("last_price") or 0.0) > 0
+                and float(q.get("open") or 0.0) > 0
+                and float(q.get("high") or 0.0) > 0
+                and float(q.get("low") or 0.0) > 0
+            ):
+                vol = float(q.get("volume") or 0.0)
+                rows.append({
+                    "date": today_str,
+                    "open": float(q["open"]),
+                    "close": float(q["last_price"]),
+                    "high": float(q["high"]),
+                    "low": float(q["low"]),
+                    "vol": vol,
+                    "volume": vol,
+                    "amount": float(q.get("turnover") or 0.0),
+                })
     elif period == "30m":
         rows = fetch_kline_rows(symbol, "30m", count=640)
     elif period == "intraday":
@@ -1135,11 +1203,151 @@ def fetch_chan_kline(symbol: str, period: str = "daily") -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+_CZSC_SIGNAL_META: tuple[tuple[str, dict[str, str]], ...] = (
+    ("一买", {"type": "buy1", "label": "1买", "color": "#10b981", "position": "bottom"}),
+    ("二买", {"type": "buy2", "label": "2买", "color": "#059669", "position": "bottom"}),
+    ("三买", {"type": "buy3", "label": "3买", "color": "#34d399", "position": "bottom"}),
+    ("一卖", {"type": "sell1", "label": "1卖", "color": "#ef4444", "position": "top"}),
+    ("二卖", {"type": "sell2", "label": "2卖", "color": "#dc2626", "position": "top"}),
+    ("三卖", {"type": "sell3", "label": "3卖", "color": "#f87171", "position": "top"}),
+)
+_CZSC_NON_SIGNAL_COLS = frozenset({"dt", "symbol", "freq", "open", "close", "high", "low", "vol", "volume", "amount"})
+
+
+def _extract_czsc_zs_boxes(bis: list[Any], fmt: str, digits: int) -> list[dict[str, Any]]:
+    """完全基于 czsc.ZS 提取连续 3 笔核心中枢并随震荡笔延伸，脱离笔不并入中枢。"""
+    zs_boxes: list[dict[str, Any]] = []
+    idx = 0
+    while idx + 2 < len(bis):
+        try:
+            core_zs = ZS(bis[idx : idx + 3])
+        except Exception:
+            idx += 1
+            continue
+        if not core_zs.is_valid():
+            idx += 1
+            continue
+        zg_val = float(core_zs.zg)
+        zd_val = float(core_zs.zd)
+        active_zs = core_zs
+        end_idx = idx + 2
+        k = idx + 3
+        while k < len(bis):
+            b = bis[k]
+            next_b = bis[k + 1] if k + 1 < len(bis) else None
+            if float(b.high) > zg_val and next_b is not None and float(next_b.low) > zg_val:
+                break
+            if float(b.low) < zd_val and next_b is not None and float(next_b.high) < zd_val:
+                break
+            if float(b.low) <= zg_val and float(b.high) >= zd_val:
+                try:
+                    ext_zs = ZS(bis[idx : k + 1])
+                    if ext_zs.is_valid():
+                        active_zs = ext_zs
+                        end_idx = k
+                        k += 1
+                        continue
+                except Exception:
+                    pass
+            break
+        zs_boxes.append({
+            "start_date": active_zs.sdt.strftime(fmt),
+            "end_date": active_zs.edt.strftime(fmt),
+            "zg": round(float(active_zs.zg), digits),
+            "zd": round(float(active_zs.zd), digits),
+            "zz": round(float(active_zs.zz), digits),
+            "gg": round(float(active_zs.gg), digits),
+            "dd": round(float(active_zs.dd), digits),
+        })
+        idx = end_idx + 1
+    return zs_boxes
+
+
+def _extract_czsc_native_markers(
+    bars: list[Any],
+    df: pd.DataFrame,
+    freq_label: str,
+    fmt: str,
+    digits: int,
+) -> list[dict[str, Any]]:
+    """完全基于 czsc.generate_czsc_signals 生成 1/2/3 类买卖点信号标记。"""
+    if len(bars) < 5:
+        return []
+    from czsc import generate_czsc_signals
+
+    signals_config = [
+        {"name": "cxt_first_buy_V221126", "freq": freq_label, "di": 1},
+        {"name": "cxt_first_sell_V221126", "freq": freq_label, "di": 1},
+        {"name": "cxt_second_bs_V230320", "freq": freq_label, "di": 1, "ma_type": "SMA", "timeperiod": 21},
+        {"name": "cxt_third_buy_V230228", "freq": freq_label, "di": 1},
+        {"name": "cxt_third_bs_V230319", "freq": freq_label, "di": 1, "ma_type": "SMA", "timeperiod": 34},
+    ]
+    init_n = min(100, max(15, len(bars) // 5))
+    if init_n >= len(bars):
+        init_n = max(1, len(bars) - 1)
+
+    sig_df = generate_czsc_signals(bars, signals_config=signals_config, init_n=init_n, df=True)
+    if sig_df is None or sig_df.empty:
+        return []
+
+    bar_hl: dict[str, tuple[float, float]] = {}
+    for r in df.itertuples():
+        dt_str = pd.Timestamp(r.date).strftime(fmt)
+        bar_hl[dt_str] = (float(r.low), float(r.high))
+
+    sig_cols = [c for c in sig_df.columns if str(c) not in _CZSC_NON_SIGNAL_COLS]
+    markers: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for col in sig_cols:
+        prev_val: str | None = None
+        for _, row in sig_df.iterrows():
+            cur = row[col]
+            if not isinstance(cur, str) or not cur or "其他" in cur:
+                prev_val = None
+                continue
+            matched_meta = None
+            for prefix, meta in _CZSC_SIGNAL_META:
+                if cur.startswith(prefix):
+                    matched_meta = meta
+                    break
+            if matched_meta is None:
+                prev_val = None
+                continue
+            if cur == prev_val:
+                continue
+            prev_val = cur
+
+            dt_str = pd.Timestamp(row["dt"]).strftime(fmt)
+            dedupe_key = (dt_str, matched_meta["type"])
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+
+            low_px, high_px = bar_hl.get(
+                dt_str,
+                (float(row.get("low") or 0.0), float(row.get("high") or 0.0)),
+            )
+            px = low_px if matched_meta["position"] == "bottom" else high_px
+            markers.append({
+                "date": dt_str,
+                "price": round(float(px), digits),
+                "type": matched_meta["type"],
+                "label": matched_meta["label"],
+                "color": matched_meta["color"],
+                "position": matched_meta["position"],
+                "desc": f"czsc原生信号 [{cur}]",
+            })
+
+    markers.sort(key=lambda m: m["date"])
+    return markers
+
+
 def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str, Any]:
     """生成缠论分析全景数据：K线、MA、MACD、笔、中枢、1/2/3类买卖点标记、自动目标位与止损位。"""
     symbol, market, code = parse_chan_symbol(query)
     quote = fetch_tx_quote_summary(symbol)
-    df = fetch_chan_kline(symbol, period)
+    df = fetch_chan_kline(symbol, period, quote=quote)
 
     if df.empty or len(df) < 5:
         return {
@@ -1151,10 +1359,10 @@ def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str,
 
     df = df.copy().sort_values("date").reset_index(drop=True)
 
-    # 计算均线
-    df["ma5"] = df["close"].rolling(5).mean().round(2)
-    df["ma10"] = df["close"].rolling(10).mean().round(2)
-    df["ma20"] = df["close"].rolling(20).mean().round(2)
+    # 计算均线（保留 4 位小数避免 3 位小数的 ETF 在均线计算时失真）
+    df["ma5"] = df["close"].rolling(5).mean().round(4)
+    df["ma10"] = df["close"].rolling(10).mean().round(4)
+    df["ma20"] = df["close"].rolling(20).mean().round(4)
     df["vol_ma5"] = df["vol"].rolling(5).mean().round(1)
     df["vol_ma10"] = df["vol"].rolling(10).mean().round(1)
 
@@ -1202,146 +1410,12 @@ def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str,
             "low": round(float(bi.low), digits),
         })
 
-    # 2. 提取中枢
-    zs_boxes = []
-    if len(bis) >= 5:
-        for j in range(4, len(bis)):
-            try:
-                zs = ZS(bis[j - 4: j + 1])
-                if zs.is_valid():
-                    s_dt = zs.sdt if hasattr(zs, "sdt") else bis[j - 4].fx_a.dt
-                    e_dt = zs.edt if hasattr(zs, "edt") else bis[j].fx_b.dt
-                    zs_boxes.append({
-                        "start_date": s_dt.strftime(fmt),
-                        "end_date": e_dt.strftime(fmt),
-                        "zg": round(float(zs.zg), digits),
-                        "zd": round(float(zs.zd), digits),
-                        "zz": round(float(zs.zz), digits) if hasattr(zs, "zz") else round((float(zs.zg) + float(zs.zd)) / 2, digits),
-                        "gg": round(float(zs.gg), digits) if hasattr(zs, "gg") else round(float(zs.zg), digits),
-                        "dd": round(float(zs.dd), digits) if hasattr(zs, "dd") else round(float(zs.zd), digits),
-                    })
-            except Exception:
-                pass
+    # 2. 提取中枢（完全基于 czsc.ZS）
+    zs_boxes = _extract_czsc_zs_boxes(bis, fmt, digits)
 
-    # 3. 类买卖点识别
-    def calc_bar_area(dt_a, dt_b, direction):
-        sub = df[(pd.to_datetime(df["date"]) >= dt_a) & (pd.to_datetime(df["date"]) <= dt_b)]
-        if sub.empty:
-            return 0.001
-        if direction == Direction.Down:
-            neg = sub.loc[sub["macd_bar"] < 0, "macd_bar"]
-            return float(neg.abs().sum()) if len(neg) else 0.001
-        else:
-            pos = sub.loc[sub["macd_bar"] > 0, "macd_bar"]
-            return float(pos.sum()) if len(pos) else 0.001
-
-    markers = []
-    for i in range(2, len(bis)):
-        curr_bi = bis[i]
-        prev_bi = bis[i - 1]
-        prev2_bi = bis[i - 2]
-
-        if curr_bi.direction == Direction.Down:
-            curr_low = float(curr_bi.low)
-            dt_b = curr_bi.fx_b.dt.strftime(fmt)
-
-            # 3买：低点在中枢之上
-            recent_zs = [z for z in zs_boxes if z["end_date"] <= curr_bi.fx_a.dt.strftime(fmt)]
-            if recent_zs and curr_low > recent_zs[-1]["zg"]:
-                target_zs = recent_zs[-1]
-                markers.append({
-                    "date": dt_b,
-                    "price": round(curr_low, digits),
-                    "type": "buy3",
-                    "label": "3买",
-                    "color": "#34d399",
-                    "position": "bottom",
-                    "desc": f"3买突破回踩: 低点{curr_low:.{digits}f}守住中枢上沿{target_zs['zg']:.{digits}f}",
-                })
-                continue
-
-            # 2买/类2买：前一笔向上反弹，前前笔为低点，回踩不破前低
-            if prev2_bi.direction == Direction.Down and prev_bi.direction == Direction.Up:
-                if curr_low > float(prev2_bi.low) and curr_low <= float(prev_bi.high) * 0.98:
-                    markers.append({
-                        "date": dt_b,
-                        "price": round(curr_low, digits),
-                        "type": "buy2",
-                        "label": "2买",
-                        "color": "#059669",
-                        "position": "bottom",
-                        "desc": f"类2买确认: 回踩低点{curr_low:.{digits}f}未破前低{float(prev2_bi.low):.{digits}f}",
-                    })
-                    continue
-
-            # 1买：底背驰
-            early_down = [b for b in bis[:i] if b.direction == Direction.Down]
-            if early_down:
-                last_early = early_down[-1]
-                area_curr = calc_bar_area(curr_bi.fx_a.dt, curr_bi.fx_b.dt, Direction.Down)
-                area_prev = calc_bar_area(last_early.fx_a.dt, last_early.fx_b.dt, Direction.Down)
-                if curr_low <= float(last_early.low) * 1.01 and area_curr < area_prev * 0.85:
-                    markers.append({
-                        "date": dt_b,
-                        "price": round(curr_low, digits),
-                        "type": "buy1",
-                        "label": "1买",
-                        "color": "#10b981",
-                        "position": "bottom",
-                        "desc": f"1买底背驰: 绿柱动能萎缩至 {round(area_curr / max(area_prev, 0.001) * 100, 1)}%",
-                    })
-                    continue
-
-        elif curr_bi.direction == Direction.Up:
-            curr_high = float(curr_bi.high)
-            dt_b = curr_bi.fx_b.dt.strftime(fmt)
-
-            # 3卖：高点在中枢下沿之下
-            recent_zs = [z for z in zs_boxes if z["end_date"] <= curr_bi.fx_a.dt.strftime(fmt)]
-            if recent_zs and curr_high < recent_zs[-1]["zd"]:
-                target_zs = recent_zs[-1]
-                markers.append({
-                    "date": dt_b,
-                    "price": round(curr_high, digits),
-                    "type": "sell3",
-                    "label": "3卖",
-                    "color": "#f87171",
-                    "position": "top",
-                    "desc": f"3卖破位反抽: 反抽高点{curr_high:.{digits}f}无法触及中枢下沿{target_zs['zd']:.{digits}f}",
-                })
-                continue
-
-            # 2卖：反抽不过前高
-            if prev2_bi.direction == Direction.Up and prev_bi.direction == Direction.Down:
-                if curr_high < float(prev2_bi.high):
-                    markers.append({
-                        "date": dt_b,
-                        "price": round(curr_high, digits),
-                        "type": "sell2",
-                        "label": "2卖",
-                        "color": "#dc2626",
-                        "position": "top",
-                        "desc": f"2卖次高点: 反抽{curr_high:.{digits}f}不创新高{float(prev2_bi.high):.{digits}f}",
-                    })
-                    continue
-
-            # 1卖：顶背驰
-            early_up = [b for b in bis[:i] if b.direction == Direction.Up]
-            if early_up:
-                last_early = early_up[-1]
-                area_curr = calc_bar_area(curr_bi.fx_a.dt, curr_bi.fx_b.dt, Direction.Up)
-                area_prev = calc_bar_area(last_early.fx_a.dt, last_early.fx_b.dt, Direction.Up)
-                if curr_high >= float(last_early.high) * 0.99 and area_curr < area_prev * 0.85:
-                    markers.append({
-                        "date": dt_b,
-                        "price": round(curr_high, digits),
-                        "type": "sell1",
-                        "label": "1卖",
-                        "color": "#ef4444",
-                        "position": "top",
-                        "desc": f"1卖顶背驰: 红柱动能背驰至 {round(area_curr / max(area_prev, 0.001) * 100, 1)}%",
-                    })
-                    continue
+    # 3. 买卖点信号（完全基于 czsc.generate_czsc_signals 原生输出）
+    freq_label = freq.value if hasattr(freq, "value") else ("日线" if period == "daily" else ("30分钟" if period == "30m" else "5分钟"))
+    markers = _extract_czsc_native_markers(bars, df, str(freq_label), fmt, digits)
 
     # 4. 根据当前走势动态推导目标位与止损防守位 (紧贴当前波段，科学实战)
     last_price = float(df["close"].iloc[-1])

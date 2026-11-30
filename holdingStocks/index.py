@@ -320,6 +320,10 @@ def strategy_signal(**kw: Any) -> dict[str, Any]:
         return _signal_f26(**kw)
     kw.pop("hit_stop", None)  # 因子1 无此覆盖参
     kw.pop("hit_buy", None)
+    # 因子26的成本、峰值及攻击波覆盖参数不能传给因子1。
+    for key in ("allow_attack", "cost_px", "peak_high", "giveback_ratio",
+                "pullback_pct", "tick", "stop_kind"):
+        kw.pop(key, None)
     return _signal_f1(**kw)
 
 

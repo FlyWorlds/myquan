@@ -61,6 +61,33 @@ def _fetch_tencent_quotes(symbols: list[str]) -> dict[str, dict[str, float]]:
             }
     except Exception:
         pass
+    missing = [s for s in symbols if s not in res or float(res[s].get("last_price") or 0.0) <= 0.0]
+    if missing:
+        try:
+            try:
+                from holdingStocks.quote_feed import fetch_sina_batch
+            except ImportError:
+                from quote_feed import fetch_sina_batch
+            sina_quotes = fetch_sina_batch(missing, timeout=5)
+            for sym in missing:
+                sq = sina_quotes.get(sym)
+                if not sq:
+                    continue
+                last_price = float(sq.get("last") or sq.get("price") or 0.0)
+                prev_close = float(sq.get("prev_close") or 0.0)
+                if last_price <= 0:
+                    continue
+                raw_chg = sq.get("day_chg_pct")
+                chg_pct = round(float(raw_chg), 2) if raw_chg is not None else (
+                    round(((last_price - prev_close) / prev_close) * 100, 2) if prev_close > 0 else 0.0
+                )
+                res[sym] = {
+                    "last_price": last_price,
+                    "prev_close": prev_close,
+                    "chg_pct": chg_pct,
+                }
+        except Exception:
+            pass
     return res
 
 

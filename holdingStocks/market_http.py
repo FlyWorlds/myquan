@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import time
 from typing import Any
@@ -23,7 +24,9 @@ import requests
 _LOCK = threading.Lock()
 _THREAD_LOCAL = threading.local()
 
-_BLOCKED_STATUSES = {403, 429, 500, 501, 502, 503, 504}
+_HARD_BLOCKED_STATUSES = {403, 501}
+_TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+_BLOCKED_STATUSES = _HARD_BLOCKED_STATUSES | _TRANSIENT_STATUSES
 _WAF_MARKERS = (
     "waf.tencent.com",
     "501page.html",
@@ -32,6 +35,9 @@ _WAF_MARKERS = (
     "<html",
 )
 _DEFAULT_COOLDOWN_SEC = 600.0
+_TRANSIENT_COOLDOWN_SEC = 60.0
+_NETWORK_ERR_COOLDOWN_SEC = 120.0
+_NETWORK_ERR_THRESHOLD = 2
 
 _HOST_COOLDOWN_UNTIL: dict[str, float] = {}
 _HOST_STATS: dict[str, dict[str, Any]] = {}
@@ -43,6 +49,7 @@ _DEFAULT_HEADERS = {
     ),
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Connection": "close",
 }
 
 
@@ -51,6 +58,22 @@ def _session() -> requests.Session:
     if sess is None:
         sess = requests.Session()
         sess.headers.update(_DEFAULT_HEADERS)
+        if sys.platform == "darwin":
+            try:
+                from urllib.request import getproxies_macosx_sysconf
+
+                sysconf = {
+                    k: v
+                    for k, v in getproxies_macosx_sysconf().items()
+                    if k in ("http", "https") and v
+                }
+                if sysconf:
+                    sess.proxies.update(sysconf)
+                else:
+                    # Avoid stale/unrelated shell *_PROXY env vars hijacking HTTPS handshakes on macOS.
+                    sess.trust_env = False
+            except Exception:
+                pass
         _THREAD_LOCAL.session = sess
     return sess
 
@@ -69,8 +92,9 @@ def _is_host_tripped(host: str) -> bool:
 
 def _record_success(host: str) -> None:
     with _LOCK:
-        st = _HOST_STATS.setdefault(host, {"ok": 0, "fail": 0, "last_error": "", "tripped": False})
+        st = _HOST_STATS.setdefault(host, {"ok": 0, "fail": 0, "consec_fail": 0, "last_error": "", "tripped": False})
         st["ok"] += 1
+        st["consec_fail"] = 0
         st["tripped"] = False
 
 
@@ -83,8 +107,9 @@ def trip_host(host: str, reason: str, cooldown_sec: float = _DEFAULT_COOLDOWN_SE
         if now >= prev_until:
             should_log = True
         _HOST_COOLDOWN_UNTIL[host] = now + cooldown_sec
-        st = _HOST_STATS.setdefault(host, {"ok": 0, "fail": 0, "last_error": "", "tripped": False})
+        st = _HOST_STATS.setdefault(host, {"ok": 0, "fail": 0, "consec_fail": 0, "last_error": "", "tripped": False})
         st["fail"] += 1
+        st["consec_fail"] = st.get("consec_fail", 0) + 1
         st["last_error"] = reason
         st["tripped"] = True
     if should_log:
@@ -128,8 +153,11 @@ def http_get_text(
         return None
     try:
         resp = _session().get(url, headers=headers, timeout=timeout)
-        if resp.status_code in _BLOCKED_STATUSES:
+        if resp.status_code in _HARD_BLOCKED_STATUSES:
             trip_host(host, f"HTTP {resp.status_code}", cooldown_sec=cooldown_sec)
+            return None
+        if resp.status_code in _TRANSIENT_STATUSES:
+            trip_host(host, f"HTTP {resp.status_code}", cooldown_sec=min(cooldown_sec, _TRANSIENT_COOLDOWN_SEC))
             return None
         if encoding:
             text = resp.content.decode(encoding, errors="ignore")
@@ -141,10 +169,16 @@ def http_get_text(
         _record_success(host)
         return text
     except Exception as exc:
+        should_trip = False
+        err_msg = str(exc)[:120]
         with _LOCK:
-            st = _HOST_STATS.setdefault(host, {"ok": 0, "fail": 0, "last_error": "", "tripped": False})
+            st = _HOST_STATS.setdefault(host, {"ok": 0, "fail": 0, "consec_fail": 0, "last_error": "", "tripped": False})
             st["fail"] += 1
-            st["last_error"] = str(exc)[:120]
+            st["consec_fail"] = st.get("consec_fail", 0) + 1
+            st["last_error"] = err_msg
+            should_trip = st["consec_fail"] >= _NETWORK_ERR_THRESHOLD
+        if should_trip:
+            trip_host(host, f"network error: {err_msg[:80]}", cooldown_sec=min(cooldown_sec, _NETWORK_ERR_COOLDOWN_SEC))
         return None
 
 
@@ -169,7 +203,12 @@ def http_get_json(
 
 def fetch_qt_lines(symbols_csv: str, timeout: float = 4.5) -> str:
     """Fetch Tencent batch spot quotes across multiple healthy endpoints."""
-    for base in ("https://qt.gtimg.cn", "https://web.sqt.gtimg.cn", "http://qt.gtimg.cn"):
+    for base in (
+        "https://qt.gtimg.cn",
+        "https://web.sqt.gtimg.cn",
+        "http://qt.gtimg.cn",
+        "http://web.sqt.gtimg.cn",
+    ):
         text = http_get_text(f"{base}/q={symbols_csv}", timeout=timeout, encoding="gbk")
         if text and "~" in text:
             return text
@@ -184,9 +223,7 @@ def _em_secid(symbol: str) -> str:
     return f"0.{code}"
 
 
-def _fetch_qq_daily(symbol: str, count: int, start_date: str, vol_multiplier: float) -> list[dict[str, Any]]:
-    url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={symbol},day,{start_date},,{count},qfq"
-    data = http_get_json(url, timeout=8.0)
+def _parse_qq_daily_rows(data: dict[str, Any] | None, symbol: str, start_date: str, vol_multiplier: float) -> list[dict[str, Any]]:
     if not data:
         return []
     body = (data.get("data") or {}).get(symbol) or {}
@@ -212,39 +249,70 @@ def _fetch_qq_daily(symbol: str, count: int, start_date: str, vol_multiplier: fl
     return rows
 
 
+def _fetch_qq_daily(symbol: str, count: int, start_date: str, vol_multiplier: float) -> list[dict[str, Any]]:
+    url = f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={symbol},day,{start_date},,{count},qfq"
+    return _parse_qq_daily_rows(http_get_json(url, timeout=8.0), symbol, start_date, vol_multiplier)
+
+
+def _fetch_qq_daily_legacy(symbol: str, count: int, start_date: str, vol_multiplier: float) -> list[dict[str, Any]]:
+    for base in (
+        "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+        "http://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+    ):
+        url = f"{base}?param={symbol},day,{start_date},,{count},qfq"
+        rows = _parse_qq_daily_rows(http_get_json(url, timeout=8.0), symbol, start_date, vol_multiplier)
+        if rows:
+            return rows
+    return []
+
+
+def _parse_qq_minute_rows(data: dict[str, Any] | None, symbol: str, k_code: str) -> list[dict[str, Any]]:
+    if not data:
+        return []
+    raw_bars = ((data.get("data") or {}).get(symbol) or {}).get(k_code) or []
+    rows: list[dict[str, Any]] = []
+    for b in raw_bars:
+        if len(b) < 6:
+            continue
+        raw_dt = str(b[0])
+        dt_str = (
+            f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]} {raw_dt[8:10]}:{raw_dt[10:12]}"
+            if len(raw_dt) >= 12
+            else raw_dt
+        )
+        vol = float(b[5])
+        rows.append({
+            "date": dt_str,
+            "open": float(b[1]),
+            "close": float(b[2]),
+            "high": float(b[3]),
+            "low": float(b[4]),
+            "vol": vol,
+            "volume": vol,
+            "amount": 0.0,
+        })
+    return rows
+
+
 def _fetch_qq_minute(symbol: str, period: str, count: int) -> list[dict[str, Any]]:
     k_code = "m30" if period == "30m" else "m5"
     for base in (
         "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/kline/mkline",
         "https://ifzq.gtimg.cn/appstock/app/kline/mkline",
     ):
-        data = http_get_json(f"{base}?param={symbol},{k_code},,{count}", timeout=8.0)
-        if not data:
-            continue
-        raw_bars = ((data.get("data") or {}).get(symbol) or {}).get(k_code) or []
-        if not raw_bars:
-            continue
-        rows: list[dict[str, Any]] = []
-        for b in raw_bars:
-            if len(b) < 6:
-                continue
-            raw_dt = str(b[0])
-            dt_str = (
-                f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]} {raw_dt[8:10]}:{raw_dt[10:12]}"
-                if len(raw_dt) >= 12
-                else raw_dt
-            )
-            vol = float(b[5])
-            rows.append({
-                "date": dt_str,
-                "open": float(b[1]),
-                "close": float(b[2]),
-                "high": float(b[3]),
-                "low": float(b[4]),
-                "vol": vol,
-                "volume": vol,
-                "amount": 0.0,
-            })
+        rows = _parse_qq_minute_rows(http_get_json(f"{base}?param={symbol},{k_code},,{count}", timeout=8.0), symbol, k_code)
+        if rows:
+            return rows
+    return []
+
+
+def _fetch_qq_minute_fallback(symbol: str, period: str, count: int) -> list[dict[str, Any]]:
+    k_code = "m30" if period == "30m" else "m5"
+    for base in (
+        "https://web.ifzq.gtimg.cn/appstock/app/kline/mkline",
+        "http://ifzq.gtimg.cn/appstock/app/kline/mkline",
+    ):
+        rows = _parse_qq_minute_rows(http_get_json(f"{base}?param={symbol},{k_code},,{count}", timeout=8.0), symbol, k_code)
         if rows:
             return rows
     return []
@@ -289,6 +357,88 @@ def _fetch_em_kline(
     return rows
 
 
+def _fetch_sina_kline(
+    symbol: str,
+    period: str,
+    count: int,
+    start_date: str,
+    vol_multiplier: float,
+) -> list[dict[str, Any]]:
+    scale_map = {"daily": "240", "30m": "30", "intraday": "5"}
+    scale = scale_map.get(period, "240")
+    url = (
+        f"https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+        f"?symbol={symbol}&scale={scale}&ma=no&datalen={count}"
+    )
+    text = http_get_text(url, timeout=8.0, headers={"Referer": "https://finance.sina.com.cn/"})
+    if not text:
+        return []
+    try:
+        lidx = text.find("[")
+        ridx = text.rfind("]")
+        payload = text[lidx : ridx + 1] if lidx >= 0 and ridx > lidx else text
+        items = json.loads(payload)
+    except Exception:
+        return []
+    if not isinstance(items, list):
+        return []
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("day"):
+            continue
+        raw_dt = str(item["day"]).strip()
+        dt = raw_dt[:10] if period == "daily" else raw_dt[:16]
+        if period == "daily" and start_date and dt < start_date:
+            continue
+        vol = float(item.get("volume") or 0.0) / 100.0 * vol_multiplier
+        rows.append({
+            "date": dt,
+            "open": float(item["open"]),
+            "close": float(item["close"]),
+            "high": float(item["high"]),
+            "low": float(item["low"]),
+            "vol": vol,
+            "volume": vol,
+            "amount": float(item.get("amount") or 0.0),
+        })
+    return rows
+
+
+def _fetch_strategy_daily_fallback(
+    symbol: str,
+    start_date: str,
+    vol_multiplier: float,
+) -> list[dict[str, Any]]:
+    try:
+        from strategy.data import fetch_daily
+    except Exception:
+        return []
+    try:
+        s_date = start_date.replace("-", "") if start_date else "20240101"
+        df = fetch_daily(symbol, start_date=s_date)
+    except Exception:
+        return []
+    if df is None or getattr(df, "empty", True):
+        return []
+    rows: list[dict[str, Any]] = []
+    for _, row in df.iterrows():
+        dt = str(row.get("date") or "")[:10]
+        if not dt or (start_date and dt < start_date):
+            continue
+        vol = float(row.get("volume") if "volume" in row else row.get("vol") or 0.0) * vol_multiplier
+        rows.append({
+            "date": dt,
+            "open": float(row["open"]),
+            "close": float(row["close"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "vol": vol,
+            "volume": vol,
+            "amount": float(row.get("amount") or 0.0) if "amount" in row else 0.0,
+        })
+    return rows
+
+
 def fetch_kline_rows(
     symbol: str,
     period: str = "daily",
@@ -302,9 +452,19 @@ def fetch_kline_rows(
         rows = _fetch_qq_daily(symbol, count, start_date, vol_multiplier)
         if not rows:
             rows = _fetch_em_kline(symbol, "daily", count, start_date, vol_multiplier)
+        if not rows:
+            rows = _fetch_qq_daily_legacy(symbol, count, start_date, vol_multiplier)
+        if not rows:
+            rows = _fetch_sina_kline(symbol, "daily", count, start_date, vol_multiplier)
+        if not rows:
+            rows = _fetch_strategy_daily_fallback(symbol, start_date, vol_multiplier)
         return rows
 
     rows = _fetch_qq_minute(symbol, period, count)
     if not rows:
         rows = _fetch_em_kline(symbol, period, count, start_date, vol_multiplier)
+    if not rows:
+        rows = _fetch_qq_minute_fallback(symbol, period, count)
+    if not rows:
+        rows = _fetch_sina_kline(symbol, period, count, start_date, vol_multiplier)
     return rows

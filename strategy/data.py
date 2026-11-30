@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+import time
 from pathlib import Path
 
 import akshare as ak
@@ -15,6 +16,7 @@ AKSHARE_CALL_LOCK = threading.Lock()
 
 # 相邻两根日线日历间隔超过该值视为可疑缺口（含春节长假缓冲）
 _MAX_BAR_GAP_DAYS = 20
+_EM_ETF_FAIL_UNTIL = 0.0
 
 
 def _latest_completed_weekday(now: dt.datetime | None = None) -> dt.date:
@@ -94,23 +96,61 @@ def _normalize_daily(
     )
 
 
+def _fetch_etf_daily_sina_http(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """ETF 日线新浪 HTTP 兜底（当东财与 AkShare 均超时时使用）。"""
+    url = (
+        "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+        f"?symbol={symbol}&scale=240&ma=no&datalen=640"
+    )
+    resp = requests.get(url, headers={"Referer": "https://finance.sina.com.cn/"}, timeout=6)
+    resp.raise_for_status()
+    items = resp.json()
+    if not isinstance(items, list) or not items:
+        return _empty_daily()
+    raw = pd.DataFrame(items)
+    if "day" in raw.columns and "date" not in raw.columns:
+        raw = raw.rename(columns={"day": "date"})
+    return _normalize_daily(raw, symbol=symbol, start=start, end=end)
+
+
 def _fetch_etf_daily_remote(symbol: str, start: str, end: str) -> pd.DataFrame:
-    """ETF 前复权日线（东财 fund_etf_hist_em）。"""
+    """ETF 前复权日线（东财 fund_etf_hist_em 优先，超时后熔断切换新浪）。"""
+    global _EM_ETF_FAIL_UNTIL
     code = str(symbol).strip().lower()[2:]
+    last_exc: Exception | None = None
+    if time.monotonic() >= _EM_ETF_FAIL_UNTIL:
+        try:
+            with AKSHARE_CALL_LOCK:
+                raw = ak.fund_etf_hist_em(
+                    symbol=code,
+                    period="daily",
+                    start_date=start,
+                    end_date=end,
+                    adjust="qfq",
+                )
+            norm = _normalize_daily(raw, symbol=symbol, start=start, end=end)
+            if not norm.empty:
+                return norm
+        except Exception as exc:
+            last_exc = exc
+            _EM_ETF_FAIL_UNTIL = time.monotonic() + 300.0
     try:
         with AKSHARE_CALL_LOCK:
-            raw = ak.fund_etf_hist_em(
-            symbol=code,
-            period="daily",
-            start_date=start,
-            end_date=end,
-            adjust="qfq",
-        )
+            raw = ak.fund_etf_hist_sina(symbol=symbol)
+        norm = _normalize_daily(raw, symbol=symbol, start=start, end=end)
+        if not norm.empty:
+            return norm
     except Exception as exc:
-        raise RuntimeError(
-            f"AkShare ETF 日线拉取失败: {symbol} {start}~{end}"
-        ) from exc
-    return _normalize_daily(raw, symbol=symbol, start=start, end=end)
+        last_exc = exc
+    try:
+        norm = _fetch_etf_daily_sina_http(symbol, start, end)
+        if not norm.empty:
+            return norm
+    except Exception as exc:
+        last_exc = exc
+    raise RuntimeError(
+        f"AkShare ETF 日线拉取失败: {symbol} {start}~{end}"
+    ) from last_exc
 
 
 def _fetch_stock_daily_remote(symbol: str, start: str, end: str) -> pd.DataFrame:
