@@ -1203,17 +1203,6 @@ def fetch_chan_kline(
     return pd.DataFrame(rows)
 
 
-_CZSC_SIGNAL_META: tuple[tuple[str, dict[str, str]], ...] = (
-    ("一买", {"type": "buy1", "label": "1买", "color": "#10b981", "position": "bottom"}),
-    ("二买", {"type": "buy2", "label": "2买", "color": "#059669", "position": "bottom"}),
-    ("三买", {"type": "buy3", "label": "3买", "color": "#34d399", "position": "bottom"}),
-    ("一卖", {"type": "sell1", "label": "1卖", "color": "#ef4444", "position": "top"}),
-    ("二卖", {"type": "sell2", "label": "2卖", "color": "#dc2626", "position": "top"}),
-    ("三卖", {"type": "sell3", "label": "3卖", "color": "#f87171", "position": "top"}),
-)
-_CZSC_NON_SIGNAL_COLS = frozenset({"dt", "symbol", "freq", "open", "close", "high", "low", "vol", "volume", "amount"})
-
-
 def _extract_czsc_zs_boxes(bis: list[Any], fmt: str, digits: int) -> list[dict[str, Any]]:
     """完全基于 czsc.ZS 提取连续 3 笔核心中枢并随震荡笔延伸，脱离笔不并入中枢。"""
     zs_boxes: list[dict[str, Any]] = []
@@ -1253,6 +1242,8 @@ def _extract_czsc_zs_boxes(bis: list[Any], fmt: str, digits: int) -> list[dict[s
         zs_boxes.append({
             "start_date": active_zs.sdt.strftime(fmt),
             "end_date": active_zs.edt.strftime(fmt),
+            "_start_idx": idx,
+            "_end_idx": end_idx,
             "zg": round(float(active_zs.zg), digits),
             "zd": round(float(active_zs.zd), digits),
             "zz": round(float(active_zs.zz), digits),
@@ -1263,83 +1254,207 @@ def _extract_czsc_zs_boxes(bis: list[Any], fmt: str, digits: int) -> list[dict[s
     return zs_boxes
 
 
-def _extract_czsc_native_markers(
-    bars: list[Any],
+def _extract_czsc_structural_markers(
+    bis: list[Any],
+    zs_boxes: list[dict[str, Any]],
     df: pd.DataFrame,
-    freq_label: str,
     fmt: str,
     digits: int,
 ) -> list[dict[str, Any]]:
-    """完全基于 czsc.generate_czsc_signals 生成 1/2/3 类买卖点信号标记。"""
-    if len(bars) < 5:
-        return []
-    from czsc import generate_czsc_signals
+    """严格基于 czsc 的分型 (FX)、笔 (BI)、中枢 (ZS) 与背驰 (MACD/DIF/笔力度) 生成 1/2/3 类买卖点标记。
 
-    signals_config = [
-        {"name": "cxt_first_buy_V221126", "freq": freq_label, "di": 1},
-        {"name": "cxt_first_sell_V221126", "freq": freq_label, "di": 1},
-        {"name": "cxt_second_bs_V230320", "freq": freq_label, "di": 1, "ma_type": "SMA", "timeperiod": 21},
-        {"name": "cxt_third_buy_V230228", "freq": freq_label, "di": 1},
-        {"name": "cxt_third_bs_V230319", "freq": freq_label, "di": 1, "ma_type": "SMA", "timeperiod": 34},
-    ]
-    init_n = min(100, max(15, len(bars) // 5))
-    if init_n >= len(bars):
-        init_n = max(1, len(bars) - 1)
-
-    sig_df = generate_czsc_signals(bars, signals_config=signals_config, init_n=init_n, df=True)
-    if sig_df is None or sig_df.empty:
+    所有信号必须锚定在 cz.bi_list 已确立分型封口的笔端点 bi.fx_b 上；
+    - 1买/1卖：优先验证 a+A+b 中枢进出段背驰，其次同向相邻笔背驰（绿/红柱面积、DIF 极值、BI.power_price）；
+    - 2买/2卖：三笔回踩/反抽不破前低/不过前高（按波幅比例适配 ETF 多周期）；
+    - 3买/3卖：离开 czsc.ZS 中枢后首次回踩底分型守住 ZG / 反抽顶分型未触 ZD。
+    """
+    if len(bis) < 3 or df is None or df.empty:
         return []
 
-    bar_hl: dict[str, tuple[float, float]] = {}
-    for r in df.itertuples():
-        dt_str = pd.Timestamp(r.date).strftime(fmt)
-        bar_hl[dt_str] = (float(r.low), float(r.high))
+    dt_series = pd.to_datetime(df["date"])
 
-    sig_cols = [c for c in sig_df.columns if str(c) not in _CZSC_NON_SIGNAL_COLS]
-    markers: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, str]] = set()
+    def _bi_metrics(bi_obj: Any, is_down: bool) -> tuple[float, float, float]:
+        sub = df[(dt_series >= bi_obj.fx_a.dt) & (dt_series <= bi_obj.fx_b.dt)]
+        pow_px = float(getattr(bi_obj, "power_price", abs(float(bi_obj.high) - float(bi_obj.low))))
+        if sub.empty:
+            return 0.001, 0.0, pow_px
+        if is_down:
+            neg = sub.loc[sub["macd_bar"] < 0, "macd_bar"]
+            area = float(neg.abs().sum()) if len(neg) else 0.001
+            dif_ext = float(sub["dif"].min()) if "dif" in sub else 0.0
+        else:
+            pos = sub.loc[sub["macd_bar"] > 0, "macd_bar"]
+            area = float(pos.sum()) if len(pos) else 0.001
+            dif_ext = float(sub["dif"].max()) if "dif" in sub else 0.0
+        return area, dif_ext, pow_px
 
-    for col in sig_cols:
-        prev_val: str | None = None
-        for _, row in sig_df.iterrows():
-            cur = row[col]
-            if not isinstance(cur, str) or not cur or "其他" in cur:
-                prev_val = None
-                continue
-            matched_meta = None
-            for prefix, meta in _CZSC_SIGNAL_META:
-                if cur.startswith(prefix):
-                    matched_meta = meta
+    def _check_divergence(curr_bi: Any, ref_bi: Any, is_down: bool) -> tuple[bool, str]:
+        area_c, dif_c, pow_c = _bi_metrics(curr_bi, is_down)
+        area_p, dif_p, pow_p = _bi_metrics(ref_bi, is_down)
+        macd_div = area_p > 0.001 and area_c < area_p * 0.88
+        dif_div = (
+            (dif_p < 0 and dif_c > dif_p * 0.90) if is_down else (dif_p > 0 and dif_c < dif_p * 0.90)
+        ) and area_c <= area_p
+        pow_div = pow_p > 0 and pow_c < pow_p * 0.80 and area_c <= area_p
+        if not (macd_div or dif_div or pow_div):
+            return False, ""
+        if macd_div:
+            ratio = round(area_c / max(area_p, 0.001) * 100, 1)
+            return True, f"{'绿柱' if is_down else '红柱'}动能萎缩至{ratio}%"
+        if dif_div:
+            return True, f"DIF黄白线{'底背驰' if is_down else '顶背驰'}({dif_c:.3f} vs {dif_p:.3f})"
+        ratio = round(pow_c / max(pow_p, 1e-6) * 100, 1)
+        return True, f"笔力度萎缩至{ratio}%"
+
+    def _div_candidates(idx: int, is_down: bool) -> list[tuple[Any, str]]:
+        target_dir = Direction.Down if is_down else Direction.Up
+        cands: list[tuple[Any, str]] = []
+        seen_ids: set[int] = set()
+        # 优先加入最近中枢的进入笔（构成标准 a+A+b 中枢背驰对比）
+        for z in reversed(zs_boxes):
+            end_idx = int(z.get("_end_idx", -1))
+            start_idx = int(z.get("_start_idx", 0))
+            if end_idx < idx and start_idx >= 1 and idx - end_idx <= 2:
+                entry_bi = bis[start_idx - 1]
+                if entry_bi.direction == target_dir:
+                    cands.append((entry_bi, "中枢背驰"))
+                    seen_ids.add(start_idx - 1)
+                break
+        for j in range(idx - 1, -1, -1):
+            if bis[j].direction == target_dir and j not in seen_ids:
+                cands.append((bis[j], "笔背驰"))
+                seen_ids.add(j)
+                if len(cands) >= 3:
                     break
-            if matched_meta is None:
-                prev_val = None
-                continue
-            if cur == prev_val:
-                continue
-            prev_val = cur
+        return cands
 
-            dt_str = pd.Timestamp(row["dt"]).strftime(fmt)
-            dedupe_key = (dt_str, matched_meta["type"])
-            if dedupe_key in seen_keys:
+    markers: list[dict[str, Any]] = []
+    emitted_zs_buy3: set[int] = set()
+    emitted_zs_sell3: set[int] = set()
+
+    for i in range(2, len(bis)):
+        curr_bi = bis[i]
+        prev_bi = bis[i - 1]
+        prev2_bi = bis[i - 2]
+        fx_b = curr_bi.fx_b
+        dt_b = fx_b.dt.strftime(fmt)
+
+        if curr_bi.direction == Direction.Down:
+            curr_low = float(curr_bi.low)
+            fx_px = round(float(getattr(fx_b, "fx", curr_low)), digits)
+
+            # 3买：中枢结束后向上离开，首次回踩笔底分型不破 ZG
+            matched_buy3 = False
+            for zs_idx in range(len(zs_boxes) - 1, -1, -1):
+                z = zs_boxes[zs_idx]
+                end_idx = int(z.get("_end_idx", -1))
+                if end_idx >= i or zs_idx in emitted_zs_buy3:
+                    continue
+                if i - end_idx <= 3 and float(prev_bi.high) > z["zg"] and curr_low > z["zg"]:
+                    emitted_zs_buy3.add(zs_idx)
+                    markers.append({
+                        "date": dt_b,
+                        "price": fx_px,
+                        "type": "buy3",
+                        "label": "3买",
+                        "color": "#34d399",
+                        "position": "bottom",
+                        "desc": f"3买(底分型+笔离开中枢回踩): 低点{curr_low:.{digits}f}守住ZG({z['zg']:.{digits}f})",
+                    })
+                    matched_buy3 = True
+                break
+            if matched_buy3:
                 continue
-            seen_keys.add(dedupe_key)
 
-            low_px, high_px = bar_hl.get(
-                dt_str,
-                (float(row.get("low") or 0.0), float(row.get("high") or 0.0)),
-            )
-            px = low_px if matched_meta["position"] == "bottom" else high_px
-            markers.append({
-                "date": dt_str,
-                "price": round(float(px), digits),
-                "type": matched_meta["type"],
-                "label": matched_meta["label"],
-                "color": matched_meta["color"],
-                "position": matched_meta["position"],
-                "desc": f"czsc原生信号 [{cur}]",
-            })
+            # 2买：下-上-下三笔结构，回调底分型高于前低且回撤达前笔波幅 >= 10%
+            if prev2_bi.direction == Direction.Down and prev_bi.direction == Direction.Up:
+                swing = float(prev_bi.high) - float(prev2_bi.low)
+                if swing > 0 and curr_low > float(prev2_bi.low) and (float(prev_bi.high) - curr_low) >= swing * 0.10:
+                    markers.append({
+                        "date": dt_b,
+                        "price": fx_px,
+                        "type": "buy2",
+                        "label": "2买",
+                        "color": "#059669",
+                        "position": "bottom",
+                        "desc": f"2买(底分型+三笔结构): 低点{curr_low:.{digits}f}未破前低{float(prev2_bi.low):.{digits}f}",
+                    })
+                    continue
 
-    markers.sort(key=lambda m: m["date"])
+            # 1买：底分型 + 中枢/同向笔底背驰
+            for ref_bi, div_scope in _div_candidates(i, True):
+                if curr_low <= float(ref_bi.low) * 1.001:
+                    is_div, div_note = _check_divergence(curr_bi, ref_bi, True)
+                    if is_div:
+                        markers.append({
+                            "date": dt_b,
+                            "price": fx_px,
+                            "type": "buy1",
+                            "label": "1买",
+                            "color": "#10b981",
+                            "position": "bottom",
+                            "desc": f"1买(底分型+{div_scope}): 低点{curr_low:.{digits}f}，{div_note}",
+                        })
+                        break
+
+        elif curr_bi.direction == Direction.Up:
+            curr_high = float(curr_bi.high)
+            fx_px = round(float(getattr(fx_b, "fx", curr_high)), digits)
+
+            # 3卖：中枢结束后向下离开，首次反抽笔顶分型不过 ZD
+            matched_sell3 = False
+            for zs_idx in range(len(zs_boxes) - 1, -1, -1):
+                z = zs_boxes[zs_idx]
+                end_idx = int(z.get("_end_idx", -1))
+                if end_idx >= i or zs_idx in emitted_zs_sell3:
+                    continue
+                if i - end_idx <= 3 and float(prev_bi.low) < z["zd"] and curr_high < z["zd"]:
+                    emitted_zs_sell3.add(zs_idx)
+                    markers.append({
+                        "date": dt_b,
+                        "price": fx_px,
+                        "type": "sell3",
+                        "label": "3卖",
+                        "color": "#f87171",
+                        "position": "top",
+                        "desc": f"3卖(顶分型+笔离开中枢反抽): 高点{curr_high:.{digits}f}未触ZD({z['zd']:.{digits}f})",
+                    })
+                    matched_sell3 = True
+                break
+            if matched_sell3:
+                continue
+
+            # 2卖：上-下-上三笔结构，反抽顶分型低于前高且反弹达前笔波幅 >= 10%
+            if prev2_bi.direction == Direction.Up and prev_bi.direction == Direction.Down:
+                swing = float(prev2_bi.high) - float(prev_bi.low)
+                if swing > 0 and curr_high < float(prev2_bi.high) and (curr_high - float(prev_bi.low)) >= swing * 0.10:
+                    markers.append({
+                        "date": dt_b,
+                        "price": fx_px,
+                        "type": "sell2",
+                        "label": "2卖",
+                        "color": "#dc2626",
+                        "position": "top",
+                        "desc": f"2卖(顶分型+三笔结构): 高点{curr_high:.{digits}f}不过前高{float(prev2_bi.high):.{digits}f}",
+                    })
+                    continue
+
+            # 1卖：顶分型 + 中枢/同向笔顶背驰
+            for ref_bi, div_scope in _div_candidates(i, False):
+                if curr_high >= float(ref_bi.high) * 0.999:
+                    is_div, div_note = _check_divergence(curr_bi, ref_bi, False)
+                    if is_div:
+                        markers.append({
+                            "date": dt_b,
+                            "price": fx_px,
+                            "type": "sell1",
+                            "label": "1卖",
+                            "color": "#ef4444",
+                            "position": "top",
+                            "desc": f"1卖(顶分型+{div_scope}): 高点{curr_high:.{digits}f}，{div_note}",
+                        })
+                        break
+
     return markers
 
 
@@ -1413,9 +1528,8 @@ def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str,
     # 2. 提取中枢（完全基于 czsc.ZS）
     zs_boxes = _extract_czsc_zs_boxes(bis, fmt, digits)
 
-    # 3. 买卖点信号（完全基于 czsc.generate_czsc_signals 原生输出）
-    freq_label = freq.value if hasattr(freq, "value") else ("日线" if period == "daily" else ("30分钟" if period == "30m" else "5分钟"))
-    markers = _extract_czsc_native_markers(bars, df, str(freq_label), fmt, digits)
+    # 3. 买卖点信号（严格基于 czsc 的分型 FX、笔 BI 与中枢 ZS 生成，锚定笔端点 bi.fx_b）
+    markers = _extract_czsc_structural_markers(bis, zs_boxes, df, fmt, digits)
 
     # 4. 根据当前走势动态推导目标位与止损防守位 (紧贴当前波段，科学实战)
     last_price = float(df["close"].iloc[-1])
@@ -1557,7 +1671,7 @@ def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str,
         "latest_marker": latest_marker,
         "kline": kline_list,
         "bi_lines": bi_lines,
-        "zs_boxes": zs_boxes[-10:],
+        "zs_boxes": [{k: v for k, v in z.items() if k not in ("_start_idx", "_end_idx")} for z in zs_boxes[-10:]],
         "markers": markers,
     }
 

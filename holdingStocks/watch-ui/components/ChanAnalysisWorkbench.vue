@@ -1821,7 +1821,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="flex items-center gap-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1">
-            <span class="text-[11px]">自动重绘:</span>
+            <span class="text-[11px]">自动刷新:</span>
             <button
               v-for="sec in [5, 15, 30, 60, 0]"
               :key="sec"

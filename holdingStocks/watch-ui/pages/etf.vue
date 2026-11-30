@@ -62,6 +62,7 @@ const searchQuery = ref('')
 const sortField = ref<'change_pct' | 'amount_wan' | 'code'>('change_pct')
 const sortOrder = ref<'desc' | 'asc'>('desc')
 const autoRefresh = ref(true)
+const refreshIntervalSec = ref<number>(10)
 
 // 动量轮动数据
 const rotationData = ref<RotationData | null>(null)
@@ -191,17 +192,36 @@ async function submitCreatePlan() {
 }
 
 let refreshTimer: any = null
-onMounted(() => {
-  loadFavorites()
-  fetchEtfs()
-  fetchRotation()
-  fetchPlans()
+function restartRefreshTimer() {
+  if (refreshTimer) {
+    clearInterval(refreshTimer)
+    refreshTimer = null
+  }
+  if (!autoRefresh.value || refreshIntervalSec.value <= 0) return
   refreshTimer = setInterval(() => {
     if (autoRefresh.value) {
       if (currentView.value === 'universe') fetchEtfs(true)
       else if (currentView.value === 'rotation') fetchRotation()
     }
-  }, 10000)
+  }, refreshIntervalSec.value * 1000)
+}
+
+function setEtfRefreshSec(sec: number) {
+  if (sec <= 0) {
+    autoRefresh.value = false
+  } else {
+    autoRefresh.value = true
+    refreshIntervalSec.value = sec
+  }
+  restartRefreshTimer()
+}
+
+onMounted(() => {
+  loadFavorites()
+  fetchEtfs()
+  fetchRotation()
+  fetchPlans()
+  restartRefreshTimer()
 })
 
 onBeforeUnmount(() => {
@@ -342,16 +362,25 @@ function categoryBadgeClass(cat: string): string {
           </button>
         </div>
 
-        <!-- 自动刷新开关 -->
-        <button
-          type="button"
-          class="btn text-xs flex items-center gap-1.5 transition-colors"
-          :class="autoRefresh ? 'btn-secondary text-accent' : 'btn-ghost text-ui-text-3'"
-          @click="autoRefresh = !autoRefresh"
-        >
+        <!-- 自动刷新开关与档位 -->
+        <div class="flex items-center gap-1 rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-xs">
           <span class="inline-block h-2 w-2 rounded-full" :class="autoRefresh ? 'bg-emerald-400 animate-pulse' : 'bg-ui-text-3'" />
-          <span>{{ autoRefresh ? '自动刷新 (10s)' : '已暂停' }}</span>
-        </button>
+          <span class="text-[11px] text-ui-text-3 mr-0.5">自动刷新:</span>
+          <button
+            v-for="sec in [5, 10, 30, 0]"
+            :key="sec"
+            type="button"
+            class="rounded px-1.5 py-0.5 text-[11px] font-mono transition-colors"
+            :class="
+              (sec === 0 ? !autoRefresh : autoRefresh && refreshIntervalSec === sec)
+                ? 'bg-accent text-white font-semibold'
+                : 'text-ui-text-2 hover:text-ui-text'
+            "
+            @click="setEtfRefreshSec(sec)"
+          >
+            {{ sec === 0 ? '关' : `${sec}s` }}
+          </button>
+        </div>
 
         <button
           type="button"
