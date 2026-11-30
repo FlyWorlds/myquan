@@ -61,9 +61,9 @@ def sina_to_secid(sina: str) -> str:
     s = str(sina or "").strip().lower()
     if s.startswith("sh"):
         return f"1.{s[2:]}"
-    if s.startswith("sz"):
+    if s.startswith(("sz", "bj")):
         return f"0.{s[2:]}"
-    if s.startswith(("6", "5", "9")):
+    if s.startswith(("6", "5")) or (s.startswith("9") and not s.startswith("92")):
         return f"1.{s}"
     return f"0.{s}"
 
@@ -519,6 +519,10 @@ def _em_tick_from_data(data: dict[str, Any]) -> dict[str, float | None]:
     }
 
 
+_SSE_LOG_LOCK = threading.Lock()
+_SSE_LAST_FAIL_LOG_T = 0.0
+
+
 class EastmoneySseFeed:
     """单标的东财 SSE；断线指数退避重连。"""
 
@@ -537,9 +541,9 @@ class EastmoneySseFeed:
         self.on_log = on_log or (lambda _m: None)
 
     def run(self) -> None:
+        global _SSE_LAST_FAIL_LOG_T
         backoff = 10.0
         url_i = 0
-        last_log_t = 0.0
         while not self.stop.is_set():
             url = _EM_SSE_URLS[url_i % len(_EM_SSE_URLS)]
             url_i += 1
@@ -549,12 +553,16 @@ class EastmoneySseFeed:
             except Exception as e:  # noqa: BLE001
                 self.hub.mark_sse_down()
                 now_t = time.monotonic()
-                if now_t - last_log_t > 30.0:
+                should_log = False
+                with _SSE_LOG_LOCK:
+                    if now_t - _SSE_LAST_FAIL_LOG_T >= 120.0:
+                        _SSE_LAST_FAIL_LOG_T = now_t
+                        should_log = True
+                if should_log:
                     self.on_log(f"SSE {self.sina} 暂不可用（由极速批量兜底）: {e}")
-                    last_log_t = now_t
                 if self.stop.wait(backoff):
                     break
-                backoff = min(120.0, backoff * 1.5)
+                backoff = min(300.0, backoff * 1.5)
 
     def _stream_once(self, url: str) -> None:
         params = {
@@ -566,12 +574,12 @@ class EastmoneySseFeed:
             "ut": "fa5fd1943c7b386f172d6893dbfba10b",
             "dect": "1",
         }
-        with requests.get(
+        with _quote_http_get(
             url,
             params=params,
             headers=_EM_HEADERS,
             stream=True,
-            timeout=(2, 60),
+            timeout=(4, 60),
         ) as resp:
             resp.raise_for_status()
             self.on_log(f"SSE 已连接 {self.sina} via {url.split('/')[2]}")

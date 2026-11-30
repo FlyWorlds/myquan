@@ -2902,85 +2902,87 @@ def publish_watch_snapshot(
         strategy38_payload = previous.get("strategy38") or (_last_watch_snapshot or {}).get("strategy38") or {}
 
     if include_strategy_panels:
-        try:
-            from strategy3_watch import build_strategy3_payload
-            strategy3 = build_strategy3_payload(
-                session=session_today or None,
-                get_quote=get_quote,
-                batch_quote=_batch_quote,
-            )
-        except Exception as e:  # noqa: BLE001
-            print(f"[{_now()}] 策略三快照失败（继续盯盘）: {e}")
-            strategy3 = {"error": str(e), "rows": []}
-        try:
-            from strategy8_watch import build_strategy8_payload
-            strategy8 = build_strategy8_payload(
-                session=session_today or None,
-                get_quote=get_quote,
-                batch_quote=_batch_quote,
-            )
-        except Exception:  # noqa: BLE001
-            strategy8 = {}
-        except Exception as e:  # noqa: BLE001
-            print(f"[{_now()}] 策略八快照失败（继续盯盘）: {e}")
-            strategy8 = {"error": str(e), "rows": []}
+        if "strategy3" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy3_watch import build_strategy3_payload
+                strategy3 = build_strategy3_payload(
+                    session=session_today or None,
+                    get_quote=get_quote,
+                    batch_quote=_batch_quote,
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[{_now()}] 策略三快照失败（继续盯盘）: {e}")
+                strategy3 = {"error": str(e), "rows": []}
+        if "strategy8" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy8_watch import build_strategy8_payload
+                strategy8 = build_strategy8_payload(
+                    session=session_today or None,
+                    get_quote=get_quote,
+                    batch_quote=_batch_quote,
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[{_now()}] 策略八快照失败（继续盯盘）: {e}")
+                strategy8 = {"error": str(e), "rows": []}
     sectors = _sectors_for_snapshot(fetch_sectors=fetch_sectors)
     if include_strategy_panels:
-        try:
-            from strategy15_watch import build_strategy15_payload
+        if "strategy15" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy15_watch import build_strategy15_payload
 
-            strategy15 = build_strategy15_payload(
-                session=session_today or None,
-                strategy1_rows=[
-                    r
-                    for r in rows
-                    if not r.get("error")
-                ],
-            )
-        except Exception as e:  # noqa: BLE001
-            print(f"[{_now()}] 策略十五快照失败（继续盯盘）: {e}")
-            strategy15 = {"error": str(e), "rows": []}
-        try:
-            from strategy17_watch import cached_strategy17_rows
+                strategy15 = build_strategy15_payload(
+                    session=session_today or None,
+                    strategy1_rows=[
+                        r
+                        for r in rows
+                        if not r.get("error")
+                    ],
+                )
+            except Exception as e:  # noqa: BLE001
+                print(f"[{_now()}] 策略十五快照失败（继续盯盘）: {e}")
+                strategy15 = {"error": str(e), "rows": []}
+        if "strategy17" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy17_watch import cached_strategy17_rows
 
-            strategy17_rows = cached_strategy17_rows()
-        except Exception:  # noqa: BLE001
-            strategy17_rows = []
-        strategy35_payload: dict[str, Any] = {}
-        try:
-            from strategy35_watch import get_strategy35_timing_payload
+                strategy17_rows = cached_strategy17_rows()
+            except Exception:  # noqa: BLE001
+                strategy17_rows = []
+        if "strategy35" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy35_watch import get_strategy35_timing_payload
 
-            strategy35_payload = get_strategy35_timing_payload()
-        except Exception as e:  # noqa: BLE001
-            strategy35_payload = {"error": str(e)}
-        strategy36_payload: dict[str, Any] = {}
-        try:
-            from strategy36_watch import get_strategy36_timing_payload
+                strategy35_payload = get_strategy35_timing_payload()
+            except Exception as e:  # noqa: BLE001
+                strategy35_payload = {"error": str(e)}
+        if "strategy36" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy36_watch import get_strategy36_timing_payload
 
-            strategy36_payload = get_strategy36_timing_payload()
-        except Exception as e:  # noqa: BLE001
-            strategy36_payload = {"error": str(e)}
-        strategy37_payload: dict[str, Any] = {}
-        try:
-            from strategy37_watch import get_strategy37_watch_payload
+                strategy36_payload = get_strategy36_timing_payload()
+            except Exception as e:  # noqa: BLE001
+                strategy36_payload = {"error": str(e)}
+        if "strategy37" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy37_watch import get_strategy37_watch_payload
 
-            strategy37_payload = get_strategy37_watch_payload()
-        except Exception as e:  # noqa: BLE001
-            strategy37_payload = {"error": str(e)}
-        strategy38_payload: dict[str, Any] = {}
-        try:
-            from strategy38_watch import get_strategy38_watch_payload
+                strategy37_payload = get_strategy37_watch_payload()
+            except Exception as e:  # noqa: BLE001
+                strategy37_payload = {"error": str(e)}
+        if "strategy38" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy38_watch import get_strategy38_watch_payload
 
-            strategy38_payload = get_strategy38_watch_payload()
-        except Exception as e:  # noqa: BLE001
-            strategy38_payload = {"error": str(e)}
-        strategy2_payload: dict[str, Any] = {}
-        try:
-            from strategy2_watch import get_strategy2_watch_payload
+                strategy38_payload = get_strategy38_watch_payload()
+            except Exception as e:  # noqa: BLE001
+                strategy38_payload = {"error": str(e)}
+        if "strategy2" in WATCH_LIVE_TAB_IDS:
+            try:
+                from strategy2_watch import get_strategy2_watch_payload
 
-            strategy2_payload = get_strategy2_watch_payload()
-        except Exception as e:  # noqa: BLE001
-            strategy2_payload = {"error": str(e)}
+                strategy2_payload = get_strategy2_watch_payload()
+            except Exception as e:  # noqa: BLE001
+                strategy2_payload = {"error": str(e)}
 
     # Retained signals are display data; never feed them back into execution.
     from alert_retention import LIVE_ALERT_RETENTION
@@ -3005,8 +3007,8 @@ def publish_watch_snapshot(
         strategy3=strategy3,
         strategy8=strategy8,
         strategy15=strategy15,
-        strategy16=_strategy16_rows_from_rows(rows),
-        strategy16b=_strategy16b_rows_from_rows(rows),
+        strategy16=_strategy16_rows_from_rows(rows) if (include_strategy_panels and "strategy16" in WATCH_LIVE_TAB_IDS) else [],
+        strategy16b=_strategy16b_rows_from_rows(rows) if (include_strategy_panels and "strategy16" in WATCH_LIVE_TAB_IDS) else [],
         strategy17=strategy17_rows,
         strategy35=strategy35_payload,
         strategy36=strategy36_payload,
@@ -3031,7 +3033,7 @@ def publish_watch_snapshot(
         snapshot["signalScanSec"] = signal_scan_sec
     # Closed fills must come from the same immutable revision as the account.
     # A quote write during enrichment must not remove the independent closed list.
-    active_quote_fn = get_quote or (_watch_feed.get_quote if _watch_feed else None)
+    active_quote_fn = (_watch_feed.get_quote if _watch_feed is not None else None) or get_quote
     if active_quote_fn is not None:
         try:
             from watch_snapshot import patch_snapshot_live_quotes
@@ -3713,6 +3715,9 @@ def _resolve_hit_stop_path_dependent(
     }
 
 
+_DAILY_FAIL_UNTIL: dict[str, float] = {}
+
+
 def _watch_daily(
     sina: str, *, lookback_days: int | None = None, force: bool = False
 ) -> pd.DataFrame:
@@ -3725,6 +3730,8 @@ def _watch_daily(
         last = _daily_last_trade_date(cached[1])
         if last is not None and last >= expected and not cached[1].empty:
             return cached[1]
+        if time.monotonic() < _DAILY_FAIL_UNTIL.get(sina, 0.0):
+            return cached[1]
     start = (pd.Timestamp.now() - pd.Timedelta(days=days)).strftime("%Y%m%d")
     end = pd.Timestamp.now().strftime("%Y%m%d")
     df = pd.DataFrame()
@@ -3736,8 +3743,12 @@ def _watch_daily(
     if last is None or last < expected:
         try:
             df = fetch_daily(sina, start, end, force_refresh=True)
+            _DAILY_FAIL_UNTIL.pop(sina, None)
         except Exception as e:  # noqa: BLE001
+            _DAILY_FAIL_UNTIL[sina] = time.monotonic() + 300.0
             print(f"[{_now()}] 日线强制刷新失败 {sina}: {e}")
+    else:
+        _DAILY_FAIL_UNTIL.pop(sina, None)
     _DAILY_CACHE[sina] = (cache_day, df)
     return df
 
@@ -11236,6 +11247,8 @@ def collect_rows(
         if isinstance(data_f2.get("factor2"), dict)
         else {}
     )
+    from copy import deepcopy
+    f2_before = deepcopy(f2_raw)
     if quotes_ok:
         f2_status = sync_factor2(
             data_f2,
@@ -11243,7 +11256,8 @@ def collect_rows(
             session=str(session_f2),
             strategy_id=STRATEGY_ID,
         )
-        save_holdings(data_f2)
+        if data_f2.get("factor2") != f2_before:
+            save_holdings(data_f2)
     else:
         f2_status = f2_raw
     for r in rows:
@@ -13911,9 +13925,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
     live_positions = (_HOLDINGS_CACHE.get("data") or {}).get("positions") or {}
     held_codes = {str(code) for code, pos in live_positions.items() if int(pos.get("qty") or 0) > 0}
     primary = sorted(primary, key=lambda item: _code_key(item["code"]) not in held_codes)
-    s1_wl = strategy1_watchlist()
-    s16_wl = strategy16_watchlist()
-    # SSE 只挂热池；批量轮询 = 热池 ∪ 策略一 ∪ 策略十六 ∪ 持仓标的 ∪ 自选 ∪ 策略3/37/38（确保所有 Tab 均有实时秒级跳动行情）
+    s1_wl = strategy1_watchlist() if STRATEGY_ID != "etf_strategy" else []
+    s16_wl = strategy16_watchlist() if STRATEGY_ID != "etf_strategy" else []
+    # SSE 只挂热池；批量轮询在非 ETF 模式下并入历史池，ETF 专项只订阅热池+持仓+自选（避免 350 只拖慢启动）
     sinas_sse = [str(w["sina"]).lower() for w in primary][: int(MAX_SSE_QUOTES)]
     seen_s = set(sinas_sse)
     sinas_batch = list(sinas_sse)
@@ -13926,8 +13940,10 @@ def cmd_watch(args: argparse.Namespace) -> None:
 
     # 扩展全站策略池与持仓代码到极速批量订阅池
     try:
-        # 持仓代码
-        for c in live_positions.keys():
+        # 持仓代码（仅实际持仓 qty > 0，避免把数百只历史清仓股票全量塞入批量轮询）
+        for c, pos in live_positions.items():
+            if not isinstance(pos, dict) or int(pos.get("qty") or 0) <= 0:
+                continue
             s = _sina_of(c).lower()
             if s and s not in seen_s:
                 seen_s.add(s)
@@ -13939,36 +13955,37 @@ def cmd_watch(args: argparse.Namespace) -> None:
             if s and s not in seen_s:
                 seen_s.add(s)
                 sinas_batch.append(s)
-        # 策略3标的
-        from strategy.strategies.strategy3.manual_scan import OUT as S3_OUT
-        s3_f = S3_OUT / "snapshot.json"
-        if s3_f.exists():
-            for r in (json.loads(s3_f.read_text()).get("rows") or []):
-                cd = r.get("code")
+        if STRATEGY_ID != "etf_strategy":
+            # 策略3标的
+            from strategy.strategies.strategy3.manual_scan import OUT as S3_OUT
+            s3_f = S3_OUT / "snapshot.json"
+            if s3_f.exists():
+                for r in (json.loads(s3_f.read_text()).get("rows") or []):
+                    cd = r.get("code")
+                    if cd:
+                        s = _sina_of(cd).lower()
+                        if s and s not in seen_s:
+                            seen_s.add(s)
+                            sinas_batch.append(s)
+            # 策略37标的
+            from strategy37_watch import load_recent_signals
+            for r in load_recent_signals(50):
+                cd = r.get("代码")
                 if cd:
                     s = _sina_of(cd).lower()
                     if s and s not in seen_s:
                         seen_s.add(s)
                         sinas_batch.append(s)
-        # 策略37标的
-        from strategy37_watch import load_recent_signals
-        for r in load_recent_signals(50):
-            cd = r.get("代码")
-            if cd:
-                s = _sina_of(cd).lower()
-                if s and s not in seen_s:
-                    seen_s.add(s)
-                    sinas_batch.append(s)
-        # 策略38标的
-        from strategy38_watch import get_strategy38_watch_payload
-        p38 = get_strategy38_watch_payload()
-        for r in (p38.get("rows") or []) + (p38.get("candidates") or []) + (p38.get("orders") or []):
-            cd = r.get("代码") or r.get("code")
-            if cd:
-                s = _sina_of(cd).lower()
-                if s and s not in seen_s:
-                    seen_s.add(s)
-                    sinas_batch.append(s)
+            # 策略38标的
+            from strategy38_watch import get_strategy38_watch_payload
+            p38 = get_strategy38_watch_payload()
+            for r in (p38.get("rows") or []) + (p38.get("candidates") or []) + (p38.get("orders") or []):
+                cd = r.get("代码") or r.get("code")
+                if cd:
+                    s = _sina_of(cd).lower()
+                    if s and s not in seen_s:
+                        seen_s.add(s)
+                        sinas_batch.append(s)
     except Exception as e:
         print(f"[{_now()}] 扩展行情订阅池失败（继续）: {e}")
     feed = QuoteFeedManager(
@@ -14538,7 +14555,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 holdings_meta = load_holdings()
             except Exception:
                 holdings_meta = {}
-            pool_codes = list(set(portfolio_pool_codes(holdings_meta) + self_watchlist_codes()))
+            pool_codes = list(set(portfolio_pool_codes(holdings_meta)) | set(self_watchlist_codes()))
             n_sync = daily_sync_stock_profiles(pool_codes)
             print(f"[{_now()}] 个股画像每日数据库同步完成（{n_sync} 只）")
         except Exception as e:  # noqa: BLE001
@@ -14549,12 +14566,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
             target=_warm_reference_data, name="watch-reference-warmup", daemon=True
         ).start()
         # 分层冷启动：首屏只扫持仓，随后默认策略，最后策略一池/其它面板后台补齐。
-        # 必须在 worker 启动前置位，否则 loop 首轮就会全量串行拉日线。
+        # 必须在 worker 启动前置位，否则 loop 首轮就会全量串行拉日线；worker 等首屏推送后再启动，避免抢占 refresh_lock。
         _set_watch_boot_stage("holdings")
-        # 先起刷新线程 + 行情源：日线预热常因缺 panda_data/网络挂住，
-        # 若堵在 feed.start() 之前，worker 一直 wait_update，快照永不更新。
-        if not worker.is_alive():
-            worker.start()
         if not quote_patch_worker.is_alive():
             quote_patch_worker.start()
         if not milestone_worker.is_alive():
@@ -14613,17 +14626,20 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 f"默认策略快照已推送: {report1}（新增 {n_primary}/{len(primary_rest)} 只 · {time.perf_counter() - t_primary:.1f}s）",
                 force=True,
             )
-            # 叠加池：后台独立轮询，不挡首屏、不进 collect_rows
-            try:
-                from strategy17_watch import start_overlay_poller
+            # 叠加池：后台独立轮询，不挡首屏、不进 collect_rows（仅在策略17启用时启动）
+            if "strategy17" in WATCH_LIVE_TAB_IDS:
+                try:
+                    from strategy17_watch import start_overlay_poller
 
-                start_overlay_poller(
-                    stop=stop,
-                    on_log=lambda m: print(f"[{_now()}] {m}"),
-                )
-                _WATCH_OVERLAY_READY.set()
-            except Exception as e:  # noqa: BLE001
-                print(f"[{_now()}] 叠加池轮询未启动（继续）: {e}")
+                    start_overlay_poller(
+                        stop=stop,
+                        on_log=lambda m: print(f"[{_now()}] {m}"),
+                    )
+                    _WATCH_OVERLAY_READY.set()
+                except Exception as e:  # noqa: BLE001
+                    print(f"[{_now()}] 叠加池轮询未启动（继续）: {e}")
+                    _WATCH_OVERLAY_READY.set()
+            else:
                 _WATCH_OVERLAY_READY.set()
             try:
                 t1 = time.perf_counter()

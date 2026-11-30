@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 import uuid
 from copy import deepcopy
 from datetime import datetime
@@ -32,6 +33,7 @@ GAP_REBUY_STRATEGY_IDS = frozenset({"strategy16"})
 LIVE_QUOTE_STALE_AFTER_SECONDS = 15.0
 
 _LOCK = threading.RLock()
+_WRITE_LOCK = threading.Lock()
 _STATE: dict[str, Any] | None = None
 _STATE_REV = 0
 _EVENTS_REV = 0
@@ -83,12 +85,13 @@ def _write_state_blob(data: dict[str, Any]) -> None:
     if _database():
         from runtime_documents import DocumentStoreError, write_document, write_merging
 
-        try:
-            _STATE_REV = write_document("strategy_simulator_state", data, _STATE_REV)
-        except DocumentStoreError as exc:
-            if "conflict" not in str(exc):
-                raise
-            _STATE_REV = write_merging("strategy_simulator_state", data)
+        with _WRITE_LOCK:
+            try:
+                _STATE_REV = write_document("strategy_simulator_state", data, _STATE_REV)
+            except DocumentStoreError as exc:
+                if "conflict" not in str(exc):
+                    raise
+                _STATE_REV = write_merging("strategy_simulator_state", data)
         return
     tmp = STATE_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -298,7 +301,7 @@ def bootstrap_book_from_daily_ohlc(
         book["bootstrap_model"] = "daily_open_break_fixed_stop"
         sync_flat_cumulative(book)
         if persist:
-            save_state()
+            save_state(sync=False)
         return out
 
     df = daily.copy()
@@ -316,7 +319,7 @@ def bootstrap_book_from_daily_ohlc(
         book["bootstrap_model"] = "daily_open_break_fixed_stop"
         sync_flat_cumulative(book)
         if persist:
-            save_state()
+            save_state(sync=False)
         return out
 
     init = float(book.get("initial_cash") or INITIAL_CASH)
@@ -423,7 +426,7 @@ def bootstrap_book_from_daily_ohlc(
     else:
         sync_flat_cumulative(book)
     if persist:
-        save_state()
+        save_state(sync=False)
     out.update(
         {
             "applied": True,
@@ -462,7 +465,7 @@ def bootstrap_book_from_factor26_replay(
         book["exit_model"] = "row_sell_level_live"
         sync_flat_cumulative(book)
         if persist:
-            save_state()
+            save_state(sync=False)
         out.update({"applied": True, "state": book.get("state")})
         return out
 
@@ -555,7 +558,7 @@ def bootstrap_book_from_factor26_replay(
     else:
         sync_flat_cumulative(book)
     if persist:
-        save_state()
+        save_state(sync=False)
     out.update(
         {
             "applied": True,
@@ -640,32 +643,48 @@ _STATE_FLUSHER: threading.Thread | None = None
 
 def _flush_state_worker() -> None:
     global _STATE_DIRTY, _STATE_REV
+    conflicts = 0
     while True:
         with _LOCK:
             if not _STATE_DIRTY or _STATE is None:
                 return
             payload = deepcopy(_STATE)
-            revision = _STATE_REV
             _STATE_DIRTY = False
         try:
-            from runtime_documents import DocumentStoreError, write_document
+            from runtime_documents import DocumentStoreError, read_document, write_document
 
-            new_revision = write_document("strategy_simulator_state", payload, revision)
+            with _WRITE_LOCK:
+                revision = _STATE_REV
+                new_revision = write_document("strategy_simulator_state", payload, revision)
+                with _LOCK:
+                    _STATE_REV = new_revision
         except DocumentStoreError as exc:
-            print(f"[strategy-simulator] 状态入库失败: {exc}")
             if "conflict" not in str(exc):
+                print(f"[strategy-simulator] 状态入库失败: {exc}")
                 with _LOCK:
                     _STATE_DIRTY = True
                 return
-            from runtime_documents import read_document
-
-            revision, _payload = read_document("strategy_simulator_state")
-            with _LOCK:
-                _STATE_REV = revision
-                _STATE_DIRTY = True
+            conflicts += 1
+            if conflicts > 5:
+                print(f"[strategy-simulator] 状态入库失败: {exc}")
+                with _LOCK:
+                    _STATE_DIRTY = True
+                return
+            try:
+                with _WRITE_LOCK:
+                    revision, _payload = read_document("strategy_simulator_state")
+                    with _LOCK:
+                        _STATE_REV = revision
+                        _STATE_DIRTY = True
+            except DocumentStoreError as read_exc:
+                print(f"[strategy-simulator] 状态入库失败: {read_exc}")
+                with _LOCK:
+                    _STATE_DIRTY = True
+                return
+            time.sleep(0.1 * conflicts)
             continue
+        conflicts = 0
         with _LOCK:
-            _STATE_REV = new_revision
             if not _STATE_DIRTY:
                 return
 

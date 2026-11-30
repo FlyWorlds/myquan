@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Any
 import numpy as np
@@ -23,6 +24,10 @@ from strategy.factors.factor35 import (
 )
 
 _CACHE: dict[str, Any] = {"ts": 0.0, "payload": None}
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL_SEC = 120.0
+_REFRESHING = False
+_REFRESH_LOCK = threading.Lock()
 
 
 TIER_STEPS_S35 = [
@@ -135,11 +140,61 @@ def _load_data_and_generate_signals() -> pd.DataFrame:
     return df
 
 
+def _trigger_background_refresh() -> None:
+    global _REFRESHING
+    with _REFRESH_LOCK:
+        if _REFRESHING:
+            return
+        _REFRESHING = True
+
+    def _worker() -> None:
+        global _REFRESHING
+        try:
+            with _CACHE_LOCK:
+                _build_strategy35_timing_payload(time.monotonic())
+        except Exception:
+            pass
+        finally:
+            with _REFRESH_LOCK:
+                _REFRESHING = False
+
+    threading.Thread(target=_worker, name="strategy35-refresh", daemon=True).start()
+
+
+def get_cached_strategy35_position_ratio(default: float = 0.30) -> float:
+    """Non-blocking cached position ratio for hot watch loops; triggers background refresh if missing/stale."""
+    payload = _CACHE.get("payload")
+    age = time.monotonic() - float(_CACHE.get("ts") or 0.0)
+    if payload is None or age >= _CACHE_TTL_SEC:
+        _trigger_background_refresh()
+    if isinstance(payload, dict):
+        try:
+            return float((payload.get("current") or {}).get("position_ratio", default))
+        except (TypeError, ValueError):
+            pass
+    return float(default)
+
+
 def get_strategy35_timing_payload(force_refresh: bool = False) -> dict[str, Any]:
     """获取策略三十五的诊断、指标、图表与说明数据。"""
     now_m = time.monotonic()
-    if (not force_refresh) and _CACHE["payload"] and (now_m - _CACHE["ts"] < 15.0):
-        return _CACHE["payload"]
+    payload = _CACHE.get("payload")
+    if (not force_refresh) and payload is not None:
+        if (now_m - float(_CACHE.get("ts") or 0.0)) >= _CACHE_TTL_SEC:
+            _trigger_background_refresh()
+        return payload
+
+    with _CACHE_LOCK:
+        now_m = time.monotonic()
+        payload = _CACHE.get("payload")
+        if (not force_refresh) and payload is not None:
+            if (now_m - float(_CACHE.get("ts") or 0.0)) >= _CACHE_TTL_SEC:
+                _trigger_background_refresh()
+            return payload
+        return _build_strategy35_timing_payload(now_m)
+
+
+def _build_strategy35_timing_payload(now_m: float) -> dict[str, Any]:
 
     try:
         df = _load_data_and_generate_signals()

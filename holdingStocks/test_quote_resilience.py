@@ -61,3 +61,14 @@ class TestFailover(unittest.TestCase):
         router = SourceRouter([('sina_batch', Mock(return_value={
             'sz000001': bad, 'sz000002': quote(-90), 'sz999999': quote()}))])
         self.assertEqual(router.fetch(['sz000001', 'sz000002'], now=NOW, continuous=True), {})
+
+    def test_leftover_missing_subset_does_not_trip_fallback(self):
+        primary = Mock(return_value={'sz000001': quote()})
+        backup = Mock(return_value={})
+        router = SourceRouter([('tencent_batch', primary), ('sina_batch', backup)])
+        for _ in range(5):
+            result = router.fetch(['sz000001', 'bj920006'], now=NOW, continuous=True)
+            self.assertEqual(list(result.keys()), ['sz000001'])
+        self.assertEqual(backup.call_count, 5)
+        self.assertEqual(router.status()['sina_batch']['circuit'], 'closed')
+        self.assertEqual(router.status()['sina_batch']['failures'], 0)

@@ -1161,11 +1161,12 @@ def dynamic_max_new_symbols_per_session() -> int:
     """与多维空仓（strategy35）建议防守仓位动态联动：
     - 仓位建议 < 60%：当天新增不超过 2 槽（单日上限 2 只）
     - 仓位建议 >= 60%：当天新增可达 3 槽（单日上限 3 只）
+    非阻塞读取缓存，避免冷启动和每轮扫描被全市场广度计算卡住。
     """
     try:
-        from strategy35_watch import get_strategy35_timing_payload
-        p = get_strategy35_timing_payload()
-        ratio = float((p.get("current") or {}).get("position_ratio", 0.30))
+        from strategy35_watch import get_cached_strategy35_position_ratio
+
+        ratio = float(get_cached_strategy35_position_ratio(0.30))
         return 3 if ratio >= 0.60 else 2
     except Exception:
         return 2

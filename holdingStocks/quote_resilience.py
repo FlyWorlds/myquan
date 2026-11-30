@@ -33,6 +33,7 @@ class SourceRouter:
 
     def fetch(self, codes, *, now=None, continuous=False, source_names=None):
         result = {}
+        had_partial_success = False
         for name, fetch in self.sources:
             if source_names is not None and name not in source_names:
                 continue
@@ -46,6 +47,7 @@ class SourceRouter:
             state['attempts'] += 1
             error = 'empty_or_stale'
             responded = False
+            errored = False
             try:
                 raw = fetch(missing, timeout=(2, 3))
                 responded = any(code in missing and usable_quote(spot, now=now, continuous=False)
@@ -53,7 +55,7 @@ class SourceRouter:
                 valid = {code: dict(spot, _quote_source=name) for code, spot in raw.items()
                          if code in missing and usable_quote(spot, now=now, continuous=continuous)}
             except Exception as exc:
-                valid, error = {}, type(exc).__name__
+                valid, error, errored = {}, type(exc).__name__, True
             state['latencyMs'] = round((self.clock()-started)*1000, 1)
             if valid:
                 if state['failures']:
@@ -62,10 +64,15 @@ class SourceRouter:
                              lastSuccessAt=(now or datetime.now()).strftime('%Y-%m-%d %H:%M:%S'))
                 state['successes'] += 1
                 result.update(valid)
+                had_partial_success = True
             elif responded:
                 # A successful response carrying the 09:25 auction quote at the bell
                 # must not trip a 30s network circuit before the first 09:30 tick arrives.
                 state.update(failures=0, retryAt=0., trips=0, lastError='stale_quote')
+            elif had_partial_success and not errored:
+                # An earlier source already fetched valid quotes for this batch; leftover
+                # missing symbols (e.g. suspended/delisted) must not trip the fallback breaker.
+                state.update(lastError='missing_subset')
             else:
                 state['failures'] += 1
                 state.update(lastError=error, lastFailureAt=(now or datetime.now()).strftime('%Y-%m-%d %H:%M:%S'))

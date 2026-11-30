@@ -130,8 +130,8 @@ def _fetch_stock_daily_remote(symbol: str, start: str, end: str) -> pd.DataFrame
 def _fetch_daily_remote(symbol: str, start: str, end: str) -> pd.DataFrame:
     """从 AkShare 拉取指定区间的前复权日线（ETF / 个股分流）。"""
     sym = str(symbol or "").strip().lower()
-    if not sym.startswith(("sh", "sz")):
-        raise ValueError(f"仅支持 A 股 sh/sz 标的: {symbol}")
+    if not sym.startswith(("sh", "sz", "bj")):
+        raise ValueError(f"仅支持 A 股 sh/sz/bj 标的: {symbol}")
     if _is_etf_symbol(sym):
         return _fetch_etf_daily_remote(sym, start, end)
     return _fetch_stock_daily_remote(sym, start, end)

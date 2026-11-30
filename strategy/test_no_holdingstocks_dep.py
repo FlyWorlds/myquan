@@ -52,13 +52,16 @@ class TestNoStrategyHoldingStocksImport(unittest.TestCase):
 
 class TestBoardRules(unittest.TestCase):
     def test_limit_pct_mainboard_vs_chi_next(self) -> None:
-        from strategy.board_rules import limit_down_pct_of, limit_up_pct_of, sina_of
+        from strategy.board_rules import limit_down_pct_of, limit_up_pct_of, market_of, sina_of
 
         self.assertEqual(limit_down_pct_of("600552"), 0.10)
         self.assertEqual(limit_up_pct_of("300001"), 0.20)
         self.assertEqual(limit_up_pct_of("688001"), 0.20)
         self.assertEqual(sina_of("600552"), "sh600552")
         self.assertEqual(sina_of("000001"), "sz000001")
+        self.assertEqual(sina_of("920006"), "bj920006")
+        self.assertEqual(sina_of("830799"), "bj830799")
+        self.assertEqual(market_of("920006"), "北证")
 
     def test_research_watchlist_nonempty(self) -> None:
         from strategy.watch_universe import WATCHLIST, research_watchlist

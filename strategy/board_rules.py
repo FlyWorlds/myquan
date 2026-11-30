@@ -12,11 +12,20 @@ def code_key(code: str) -> str:
 
 def sina_of(code: str) -> str:
     c = code_key(code)
-    return f"sh{c}" if c.startswith(("5", "6")) else f"sz{c}"
+    if c.startswith(("5", "6")):
+        return f"sh{c}"
+    if c.startswith(("43", "83", "87", "92")):
+        return f"bj{c}"
+    return f"sz{c}"
 
 
 def market_of(code: str) -> str:
-    return "上证" if sina_of(code).startswith("sh") else "深证"
+    s = sina_of(code)
+    if s.startswith("sh"):
+        return "上证"
+    if s.startswith("bj"):
+        return "北证"
+    return "深证"
 
 
 def limit_down_pct_of(code: str) -> float:
