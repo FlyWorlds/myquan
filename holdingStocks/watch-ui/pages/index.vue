@@ -1,9 +1,5 @@
 <script setup lang="ts">
-import type { HoldingRow, StrategyPicks } from '~/types/snapshot'
-import { otherAlertRows } from '~/utils/buyAlerts'
-import { sellAlerts } from '~/utils/sellAlerts'
-import { selectionRows } from '~/utils/selectionRows'
-import { createAlertPriceOrder, stickAlertRows } from '~/utils/alertBoard'
+import type { HoldingRow } from '~/types/snapshot'
 
 const route = useRoute()
 const store = useWatchStore()
@@ -81,7 +77,7 @@ const strategyTabs = computed(() => {
   return tabs.filter((tab) => !REMOVED_STRATEGIES.has(tab.id))
 })
 
-const validTabIds = computed(() => new Set(['holdings', 'strategy2', 'chan_analysis', 'national_team', ...strategyTabs.value.map((t) => t.id)]))
+const validTabIds = computed(() => new Set(['holdings', 'strategy2', 'chan_analysis', 'national_team', 'chan_stock', ...strategyTabs.value.map((t) => t.id)]))
 
 watch(
   strategyTabs,
@@ -109,7 +105,7 @@ watch(activeTab, (v) => {
   } catch {
     /* ignore */
   }
-  if (v === 'strategy2' || v === 'chan_analysis' || v === 'national_team') {
+  if (v === 'strategy2' || v === 'chan_analysis' || v === 'national_team' || v === 'chan_stock') {
     nextTick(() => {
       window.dispatchEvent(new Event('resize'))
     })
@@ -119,6 +115,7 @@ watch(activeTab, (v) => {
 function tabLabel(id: string) {
   if (id === 'strategy2' || id === 'chan_analysis') return '缠论2分析 (ETF)'
   if (id === 'national_team') return '国家队ETF持仓'
+  if (id === 'chan_stock') return '缠论个股'
   return strategyTabs.value.find((t) => t.id === id)?.label || id
 }
 
@@ -171,85 +168,12 @@ const closedHoldings = computed(() => {
   })
 })
 
-const sellAlertRows = computed(() => sellAlerts(snapshot.value?.holdings || [], closedHoldings.value))
-
-function isPaperHoldRow(r: (typeof rawSlotHoldings.value)[number]) {
-  return Number(r.持仓) <= 0 && String(r.持仓状态 || '') === '策略持有'
-}
-
-const rawPaperHoldings = computed(() => {
-  const taken = new Set(
-    [...rawSlotHoldings.value, ...closedHoldings.value].map((r) => String(r.代码 || '')),
-  )
-  return (snapshot.value?.holdings || []).filter(
-    (r) => !taken.has(String(r.代码 || '')) && isPaperHoldRow(r),
-  )
-})
-
 function byBuyTime(a: HoldingRow, b: HoldingRow): number {
   const key = (row: HoldingRow) => String(row.买入时间 || row.buy_time || row.策略入场时间 || '').trim().replace('T', ' ') || '9999-99-99 99:99:99'
   return key(a).localeCompare(key(b)) || String(a.代码 || '').localeCompare(String(b.代码 || ''))
 }
 
 const slotHoldings = computed(() => rawSlotHoldings.value.slice().sort(byBuyTime))
-const paperHoldings = computed(() => rawPaperHoldings.value.slice().sort(byBuyTime))
-const alertCards = ref<HoldingRow[]>([])
-const buyEventCards = computed(() => snapshot.value?.buySignals || [])
-const otherAlertCards = computed(() => {
-  const sellCodes = new Set(sellAlertRows.value.map((item) => String(item.row.代码 || '')))
-  const slotCodes = new Set(slotHoldings.value.map((item) => String(item.代码 || '')))
-  const candidates = otherAlertRows(alertCards.value, buyEventCards.value)
-  const seen = new Set<string>()
-  return candidates.filter((row) => {
-    const c = String(row.代码 || '')
-    if (!c || sellCodes.has(c) || slotCodes.has(c) || seen.has(c)) return false
-    seen.add(c)
-    return true
-  })
-})
-const alertPoolCount = computed(() => sellAlertRows.value.length + buyEventCards.value.length + otherAlertCards.value.length)
-const alertPriceOrder = createAlertPriceOrder(5_000, 3_000)
-let alertSortTimer: ReturnType<typeof setTimeout> | undefined
-onBeforeUnmount(() => {
-  if (alertSortTimer != null) clearTimeout(alertSortTimer)
-})
-
-function armAlertTimer(now: number) {
-  if (!import.meta.client || alertSortTimer != null || !alertCards.value.length) return
-  const wait = alertPriceOrder.remaining(now)
-  if (wait <= 0) return
-  alertSortTimer = setTimeout(() => {
-    alertSortTimer = undefined
-    const t = performance.now()
-    alertCards.value = alertPriceOrder.update(alertCards.value, t)
-    armAlertTimer(t)
-  }, wait)
-}
-
-watch(
-  snapshot,
-  (snap) => {
-    const now = performance.now()
-    const taken = new Set([
-      ...rawPaperHoldings.value.map((row) => String(row.代码 || '')),
-      ...rawSlotHoldings.value.map((row) => String(row.代码 || '')),
-      ...closedHoldings.value.map((row) => String(row.代码 || '')),
-    ])
-    const incoming = (snap?.holdings || [])
-      .filter((row) => !taken.has(String(row.代码 || '')) && !row.已实现 && !row.槽位留痕)
-      .map((row) => Number(row.持仓 || 0) > 0 ? { ...row, 置顶: true } : row)
-    const quotes = new Map<string, HoldingRow>()
-    for (const row of [...(snap?.strategy1 || []), ...(snap?.strategy16 || [])]) {
-      const code = String(row.代码 || '')
-      if (code && !quotes.has(code)) quotes.set(code, row)
-    }
-    const latest = stickAlertRows(alertCards.value, incoming, taken, quotes)
-    alertCards.value = alertPriceOrder.update(latest, now)
-    // Never debounce the snapshot or restart this timer on each quote.
-    armAlertTimer(now)
-  },
-  { immediate: true },
-)
 const slotMeta = computed(() => snapshot.value?.slotMeta)
 const closedCount = computed(() => closedHoldings.value.length)
 </script>
@@ -320,6 +244,17 @@ const closedCount = computed(() => closedHoldings.value.length)
         >
           <span class="inline-block h-2 w-2 rounded-full bg-amber-400"></span>
           国家队ETF持仓
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tab-pill flex items-center gap-1.5"
+          :class="activeTab === 'chan_stock' ? 'tab-pill-active' : 'tab-pill-idle'"
+          :aria-selected="activeTab === 'chan_stock'"
+          @click="activeTab = 'chan_stock'"
+        >
+          <span class="inline-block h-2 w-2 rounded-full bg-cyan-400"></span>
+          缠论个股
         </button>
         <template v-for="tab in strategyTabs" :key="tab.id">
           <button
@@ -395,7 +330,7 @@ const closedCount = computed(() => closedHoldings.value.length)
           </template>
         </AccountSummary>
         <SelfWatchlistManager />
-        <p v-if="snapshot && !snapshot.holdings?.length" class="text-sm text-ui-text-2">暂无持仓/当日预警；实仓登记或定盘池出现买入预警后显示于此。</p>
+        <p v-if="snapshot && !slotHoldings.length && !closedHoldings.length" class="text-sm text-ui-text-2">暂无实仓持仓；可在「缠论2分析 (ETF)」与「自选池」跟踪关注标的。</p>
         <template v-else>
           <div v-if="slotHoldings.length" class="space-y-2">
             <div class="flex flex-wrap items-baseline justify-between gap-2">
@@ -408,7 +343,7 @@ const closedCount = computed(() => closedHoldings.value.length)
                   </template>
                 </span>
               </h2>
-              <p class="text-xs text-ui-text-3">按买入时间先后排序 · 仅默认策略池入槽</p>
+              <p class="text-xs text-ui-text-3">按买入时间先后排序</p>
             </div>
             <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
               <HoldingCard v-for="row in slotHoldings" :key="'slot-' + String(row.代码)" :row="row" :account-total="snapshot?.account?.accountTotal" />
@@ -428,53 +363,6 @@ const closedCount = computed(() => closedHoldings.value.length)
               <HoldingCard v-for="row in closedHoldings" :key="'closed-' + String(row.记录ID || `${row.代码}-${row.平仓时间 || row.卖出时间 || ''}`)" :row="row" :account-total="snapshot?.account?.accountTotal" />
             </div>
           </div>
-          <div v-if="alertPoolCount" class="space-y-2">
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 class="text-sm font-semibold text-ui-text-2">
-                {{ slotHoldings.length || closedHoldings.length || paperHoldings.length ? '预警' : '持仓列表' }}
-                <span class="ml-1 font-normal text-ui-text-3">{{ alertPoolCount }}</span>
-              </h2>
-              <p class="text-xs text-ui-text-3">排序每5秒更新 · 触买当天保留 · 红色线内、灰色线外</p>
-            </div>
-            <div class="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
-              <HoldingCard
-                v-for="item in sellAlertRows"
-                :key="'sell-' + String(item.row.记录ID || item.row.代码) + item.state"
-                dense
-                band="inside"
-                :sell-state="item.state"
-                :sell-filled="item.filled"
-                :row="item.row"
-                :account-total="snapshot?.account?.accountTotal"
-              />
-              <HoldingCard
-                v-for="row in buyEventCards"
-                :key="'buy-event-' + String(row.记录ID)"
-                dense band="inside" :row="row"
-                :account-total="snapshot?.account?.accountTotal"
-              />
-              <HoldingCard
-                v-for="row in otherAlertCards"
-                :key="'other-' + String(row.代码)"
-                dense
-                :band="row.预警线内 === false ? 'outside' : 'inside'"
-                :row="row"
-                :account-total="snapshot?.account?.accountTotal"
-              />
-            </div>
-          </div>
-          <div v-if="paperHoldings.length" class="space-y-2">
-            <div class="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 class="text-sm font-semibold text-ui-text-2">
-                策略持有
-                <span class="ml-1 font-normal text-ui-text-3">{{ paperHoldings.length }}</span>
-              </h2>
-              <p class="text-xs text-ui-text-3">日线回放仍持有、未入四槽 · 与策略十六「策略持有」同步</p>
-            </div>
-            <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              <HoldingCard v-for="row in paperHoldings" :key="'paper-' + String(row.代码)" :row="row" :account-total="snapshot?.account?.accountTotal" />
-            </div>
-          </div>
         </template>
       </section>
 
@@ -486,6 +374,11 @@ const closedCount = computed(() => closedHoldings.value.length)
       <!-- 国家队宽基 ETF 持仓 -->
       <section v-show="activeTab === 'national_team'">
         <NationalTeamEtfPanel />
+      </section>
+
+      <!-- 缠论个股（自选 + 多因子缠论筛选） -->
+      <section v-show="activeTab === 'chan_stock'">
+        <ChanStockWorkbench />
       </section>
     </template>
 

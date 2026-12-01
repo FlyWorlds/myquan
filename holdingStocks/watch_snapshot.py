@@ -1340,59 +1340,68 @@ def build_watch_snapshot(
         _row_json(r)
         for r in filter_portfolio_holdings(rows, portfolio_codes=portfolio_codes, strategy_codes=strategy_codes)
     ])
-    try:
-        from watch_config import strategy1_codes as _s1_codes_fn
+    from watch_config import STRATEGY_ID as _DEFAULT_SID
 
-        s1_codes = _s1_codes_fn()
-    except Exception:  # noqa: BLE001
-        s1_codes = set(strategy_codes)
-    strategy1_rows = _fill_stock_names(_sort_pool_rows(
-        [
-            _retag_strategy1_row(_strip_holdings_pnl(r))
-            for r in rows
-            if code_key(str(r.get("代码") or "")) in s1_codes
-            or (r.get("预警保留") and str(r.get("信号策略ID") or "") == "strategy1")
-        ]
-    ))
-    try:
-        from watch_config import core_leader_codes
-
-        s16_codes = core_leader_codes()
-    except Exception:  # noqa: BLE001
-        s16_codes = set()
-    if strategy16 is not None:
-        strategy16_rows = _fill_stock_names(_sort_pool_rows(
-            [_retag_strategy16_row(_strip_holdings_pnl(r)) for r in strategy16]
-        ))
+    active_sid = str(meta.get("strategyId") or _DEFAULT_SID)
+    if active_sid == "etf_strategy":
+        strategy1_rows = []
+        strategy16_rows = _fill_stock_names([_retag_strategy16_row(_strip_holdings_pnl(r)) for r in (strategy16 or [])])
+        strategy16b_rows = _fill_stock_names([_row_json(r) for r in (strategy16b or [])])
+        strategy17_rows = _fill_stock_names([_row_json(r) for r in (strategy17 or [])])
     else:
-        strategy16_rows = _fill_stock_names(_sort_pool_rows(
+        try:
+            from watch_config import strategy1_codes as _s1_codes_fn
+
+            s1_codes = _s1_codes_fn()
+        except Exception:  # noqa: BLE001
+            s1_codes = set(strategy_codes)
+        strategy1_rows = _fill_stock_names(_sort_pool_rows(
             [
-                _retag_strategy16_row(_strip_holdings_pnl(r))
+                _retag_strategy1_row(_strip_holdings_pnl(r))
                 for r in rows
-                if code_key(str(r.get("代码") or "")) in s16_codes
-                or (r.get("预警保留") and str(r.get("信号策略ID") or "") == "strategy16")
+                if code_key(str(r.get("代码") or "")) in s1_codes
+                or (r.get("预警保留") and str(r.get("信号策略ID") or "") == "strategy1")
             ]
         ))
-    if strategy16b is not None:
-        strategy16b_rows = _fill_stock_names([_row_json(r) for r in strategy16b])
-    else:
-        strategy16b_rows = _fill_stock_names([dict(r) for r in strategy16_rows])
-    try:
-        from watch_config import ziyang_codes
+        try:
+            from watch_config import core_leader_codes
 
-        s17_codes = ziyang_codes()
-    except Exception:  # noqa: BLE001
-        s17_codes = set()
-    if strategy17 is not None:
-        strategy17_rows = _fill_stock_names([_row_json(r) for r in strategy17])
-    else:
-        strategy17_rows = _fill_stock_names(_sort_pool_rows(
-            [
-                _strip_holdings_pnl(r)
-                for r in rows
-                if code_key(str(r.get("代码") or "")) in s17_codes
-            ]
-        ))
+            s16_codes = core_leader_codes()
+        except Exception:  # noqa: BLE001
+            s16_codes = set()
+        if strategy16 is not None:
+            strategy16_rows = _fill_stock_names(_sort_pool_rows(
+                [_retag_strategy16_row(_strip_holdings_pnl(r)) for r in strategy16]
+            ))
+        else:
+            strategy16_rows = _fill_stock_names(_sort_pool_rows(
+                [
+                    _retag_strategy16_row(_strip_holdings_pnl(r))
+                    for r in rows
+                    if code_key(str(r.get("代码") or "")) in s16_codes
+                    or (r.get("预警保留") and str(r.get("信号策略ID") or "") == "strategy16")
+                ]
+            ))
+        if strategy16b is not None:
+            strategy16b_rows = _fill_stock_names([_row_json(r) for r in strategy16b])
+        else:
+            strategy16b_rows = _fill_stock_names([dict(r) for r in strategy16_rows])
+        try:
+            from watch_config import ziyang_codes
+
+            s17_codes = ziyang_codes()
+        except Exception:  # noqa: BLE001
+            s17_codes = set()
+        if strategy17 is not None:
+            strategy17_rows = _fill_stock_names([_row_json(r) for r in strategy17])
+        else:
+            strategy17_rows = _fill_stock_names(_sort_pool_rows(
+                [
+                    _strip_holdings_pnl(r)
+                    for r in rows
+                    if code_key(str(r.get("代码") or "")) in s17_codes
+                ]
+            ))
     slot_meta = None
     for r in rows:
         if isinstance(r.get("_slot_meta"), dict):

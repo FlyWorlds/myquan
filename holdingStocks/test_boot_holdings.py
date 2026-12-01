@@ -124,6 +124,73 @@ class BootHoldingsTests(unittest.TestCase):
             with patch.object(index,"_enrich_comprehensive_trade_return",side_effect=AssertionError("mixed revision")):
                 self.assertFalse(index._enrich_snapshot_comprehensive_trade_returns(snapshot))
 
+    def test_update_boot_progress_advances_ts_and_heartbeat_refreshes_elapsed(self):
+        import time
+        import index
+
+        sent: list[dict] = []
+        base = {
+            "type": "snapshot",
+            "ts": 1_700_000_000_000,
+            "updatedAt": "2026-10-14 09:30:00",
+            "clock": "2026-10-14 09:30:00",
+            "boot": True,
+        }
+        orig_snap = index._last_watch_snapshot
+        orig_started = index._BOOT_STARTED_AT
+        orig_progress = dict(index._BOOT_PROGRESS)
+        orig_stage = index._WATCH_BOOT_STAGE
+        try:
+            index._reset_watch_boot_timer()
+            index._last_watch_snapshot = dict(base)
+            with (
+                patch.object(index, "_now", return_value="2026-10-14 09:30:00"),
+                patch.object(index, "_broadcast_watch_snapshot", side_effect=lambda s: sent.append(dict(s))),
+                patch.object(index, "database_enabled", return_value=False),
+            ):
+                index.update_boot_progress("primary", 3, 75, "计算核心策略指标")
+                self.assertEqual(len(sent), 1)
+                ts_stage3 = sent[0]["ts"]
+                self.assertGreater(ts_stage3, base["ts"])
+                self.assertTrue(sent[0]["boot"])
+                self.assertEqual(sent[0]["bootProgress"]["percent"], 75)
+
+                index._BOOT_STARTED_AT = time.perf_counter() - 4.2
+                hb = index._stamp_snapshot_liveness(dict(index._last_watch_snapshot))
+                self.assertGreater(hb["ts"], ts_stage3)
+                self.assertGreaterEqual(hb["bootProgress"]["elapsedSec"], 4.0)
+
+                index.update_boot_progress("full", 4, 100, "全部就绪")
+                self.assertEqual(len(sent), 2)
+                self.assertGreater(sent[1]["ts"], ts_stage3)
+                self.assertNotIn("boot", sent[1])
+                self.assertIsNone(sent[1]["bootProgress"])
+        finally:
+            index._last_watch_snapshot = orig_snap
+            index._BOOT_STARTED_AT = orig_started
+            index._BOOT_PROGRESS = orig_progress
+            index._WATCH_BOOT_STAGE = orig_stage
+
+    def test_fetch_indices_skips_tencent_retry_when_qt_batch_empty(self):
+        import index
+        import market_http
+
+        sina_spots = {
+            item["code"].lower(): {
+                "last": 3300.0 + i,
+                "prev_close": 3290.0 + i,
+            }
+            for i, item in enumerate(index.INDEX_WATCH)
+        }
+        with (
+            patch.object(market_http, "fetch_qt_lines", return_value=""),
+            patch.object(index, "fetch_sina_batch", return_value=sina_spots),
+            patch.object(index, "_fetch_tencent_index", side_effect=AssertionError("must not retry tencent per code")),
+        ):
+            out = index.fetch_indices()
+        self.assertEqual(len(out), len(index.INDEX_WATCH))
+        self.assertTrue(all(x.get("price") and x.get("error") is None for x in out))
+
 
 if __name__=="__main__":
     unittest.main()

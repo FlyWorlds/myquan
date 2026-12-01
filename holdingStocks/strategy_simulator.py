@@ -36,6 +36,8 @@ _LOCK = threading.RLock()
 _WRITE_LOCK = threading.Lock()
 _STATE: dict[str, Any] | None = None
 _STATE_REV = 0
+_STATE_GEN = 0
+_WRITTEN_GEN = 0
 _EVENTS_REV = 0
 VOID_FILE = ROOT / "strategy_signal_events.voided.json"
 
@@ -61,18 +63,20 @@ def _normalize_state(raw: Any) -> dict[str, Any]:
 
 
 def _read_state_blob() -> dict[str, Any]:
-    global _STATE_REV
+    global _STATE_REV, _WRITTEN_GEN
     if _database():
         from runtime_documents import read_document, write_document
 
-        rev, payload = read_document("strategy_simulator_state")
-        if rev == 0 and STATE_FILE.is_file():
-            payload = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict):
-                raise ValueError("strategy simulator state file is not an object")
-            rev = write_document("strategy_simulator_state", payload, 0)
-            STATE_FILE.unlink(missing_ok=True)
-        _STATE_REV = rev
+        with _WRITE_LOCK:
+            rev, payload = read_document("strategy_simulator_state")
+            if rev == 0 and STATE_FILE.is_file():
+                payload = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict):
+                    raise ValueError("strategy simulator state file is not an object")
+                rev = write_document("strategy_simulator_state", payload, 0)
+                STATE_FILE.unlink(missing_ok=True)
+            _STATE_REV = rev
+            _WRITTEN_GEN = _STATE_GEN
         return _normalize_state(payload)
     if not STATE_FILE.is_file():
         return empty_state()
@@ -80,18 +84,22 @@ def _read_state_blob() -> dict[str, Any]:
     return _normalize_state(raw)
 
 
-def _write_state_blob(data: dict[str, Any]) -> None:
-    global _STATE_REV
+def _write_state_blob(data: dict[str, Any], *, gen: int | None = None) -> None:
+    global _STATE_REV, _WRITTEN_GEN
     if _database():
         from runtime_documents import DocumentStoreError, write_document, write_merging
 
         with _WRITE_LOCK:
+            if gen is not None and gen <= _WRITTEN_GEN:
+                return
             try:
                 _STATE_REV = write_document("strategy_simulator_state", data, _STATE_REV)
             except DocumentStoreError as exc:
                 if "conflict" not in str(exc):
                     raise
                 _STATE_REV = write_merging("strategy_simulator_state", data)
+            if gen is not None:
+                _WRITTEN_GEN = gen
         return
     tmp = STATE_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -620,10 +628,12 @@ def ensure_bootstrapped(
 
 
 def load_state(*, force: bool = False) -> dict[str, Any]:
-    global _STATE
+    global _STATE, _STATE_DIRTY, _STATE_GEN
     with _LOCK:
         if _STATE is not None and not force:
             return _STATE
+        _STATE_GEN += 1
+        _STATE_DIRTY = False
         if _database():
             _STATE = _read_state_blob()
             return _STATE
@@ -642,51 +652,68 @@ _STATE_FLUSHER: threading.Thread | None = None
 
 
 def _flush_state_worker() -> None:
-    global _STATE_DIRTY, _STATE_REV
+    """Flush coalesced async state snapshots without nesting _LOCK inside _WRITE_LOCK."""
+    global _STATE_DIRTY, _STATE_FLUSHER, _STATE_REV, _WRITTEN_GEN
     conflicts = 0
-    while True:
-        with _LOCK:
-            if not _STATE_DIRTY or _STATE is None:
-                return
-            payload = deepcopy(_STATE)
-            _STATE_DIRTY = False
-        try:
+    try:
+        while True:
+            with _LOCK:
+                if not _STATE_DIRTY or _STATE is None:
+                    if _STATE_FLUSHER is threading.current_thread():
+                        _STATE_FLUSHER = None
+                    return
+                payload = deepcopy(_STATE)
+                gen = _STATE_GEN
+                _STATE_DIRTY = False
             from runtime_documents import DocumentStoreError, read_document, write_document
 
-            with _WRITE_LOCK:
-                revision = _STATE_REV
-                new_revision = write_document("strategy_simulator_state", payload, revision)
-                with _LOCK:
-                    _STATE_REV = new_revision
-        except DocumentStoreError as exc:
-            if "conflict" not in str(exc):
-                print(f"[strategy-simulator] 状态入库失败: {exc}")
-                with _LOCK:
-                    _STATE_DIRTY = True
-                return
-            conflicts += 1
-            if conflicts > 5:
-                print(f"[strategy-simulator] 状态入库失败: {exc}")
-                with _LOCK:
-                    _STATE_DIRTY = True
-                return
+            retry_sleep = 0.0
             try:
                 with _WRITE_LOCK:
-                    revision, _payload = read_document("strategy_simulator_state")
+                    if gen <= _WRITTEN_GEN:
+                        conflicts = 0
+                        continue
+                    revision = _STATE_REV
+                    new_revision = write_document("strategy_simulator_state", payload, revision)
+                    _STATE_REV = new_revision
+                    _WRITTEN_GEN = gen
+                conflicts = 0
+            except DocumentStoreError as exc:
+                if "conflict" not in str(exc):
+                    print(f"[strategy-simulator] 状态入库失败: {exc}")
                     with _LOCK:
-                        _STATE_REV = revision
                         _STATE_DIRTY = True
-            except DocumentStoreError as read_exc:
-                print(f"[strategy-simulator] 状态入库失败: {read_exc}")
+                        if _STATE_FLUSHER is threading.current_thread():
+                            _STATE_FLUSHER = None
+                    return
+                conflicts += 1
+                if conflicts > 5:
+                    print(f"[strategy-simulator] 状态入库失败: {exc}")
+                    with _LOCK:
+                        _STATE_DIRTY = True
+                        if _STATE_FLUSHER is threading.current_thread():
+                            _STATE_FLUSHER = None
+                    return
+                try:
+                    with _WRITE_LOCK:
+                        revision, _payload = read_document("strategy_simulator_state")
+                        _STATE_REV = revision
+                except DocumentStoreError as read_exc:
+                    print(f"[strategy-simulator] 状态入库失败: {read_exc}")
+                    with _LOCK:
+                        _STATE_DIRTY = True
+                        if _STATE_FLUSHER is threading.current_thread():
+                            _STATE_FLUSHER = None
+                    return
                 with _LOCK:
                     _STATE_DIRTY = True
-                return
-            time.sleep(0.1 * conflicts)
-            continue
-        conflicts = 0
+                retry_sleep = 0.1 * conflicts
+            if retry_sleep > 0:
+                time.sleep(retry_sleep)
+    finally:
         with _LOCK:
-            if not _STATE_DIRTY:
-                return
+            if _STATE_FLUSHER is threading.current_thread():
+                _STATE_FLUSHER = None
 
 
 def _mark_state_dirty() -> None:
@@ -698,27 +725,34 @@ def _mark_state_dirty() -> None:
 
 
 def save_state(data: dict[str, Any] | None = None, *, sync: bool = True) -> None:
-    global _STATE, _STATE_DIRTY
+    global _STATE, _STATE_DIRTY, _STATE_GEN
     with _LOCK:
         if data is not None:
             _STATE = data
         if _STATE is None:
             _STATE = empty_state()
         _STATE["updated_at"] = _now_str()
+        _STATE_GEN += 1
         if _database() and not sync:
             _mark_state_dirty()
             return
-        _write_state_blob(_STATE)
-        _STATE_DIRTY = False
+        gen = _STATE_GEN
+        _write_state_blob(_STATE, gen=gen)
+        if _STATE_GEN == gen:
+            _STATE_DIRTY = False
 
 
 def reset_all_state() -> None:
     """Reset durable simulator state and event stream for a fresh paper session."""
-    global _STATE
+    global _STATE, _STATE_DIRTY, _STATE_GEN
     with _LOCK:
         _STATE = empty_state()
         _STATE["updated_at"] = _now_str()
-        _write_state_blob(_STATE)
+        _STATE_GEN += 1
+        gen = _STATE_GEN
+        _write_state_blob(_STATE, gen=gen)
+        if _STATE_GEN == gen:
+            _STATE_DIRTY = False
         _write_events_blob({"updated_at": _now_str(), "events": []})
 
 
@@ -1267,18 +1301,20 @@ def evaluate_live_transition(
     )
     sess0 = _session_of(quote_ts or eval_t)
     if session_before_pnl_start(sess0):
-        book = force_book if force_book is not None else get_book(strategy_id, symbol)
         try:
             last0 = float(live_last)
         except (TypeError, ValueError):
             last0 = 0.0
-        if last0 > 0:
-            mark_book(book, last0, quote_ts=quote_ts)
-        if persist and force_book is None:
-            save_state()
+        with _LOCK:
+            book = force_book if force_book is not None else get_book(strategy_id, symbol)
+            if last0 > 0:
+                mark_book(book, last0, quote_ts=quote_ts)
+            if persist and force_book is None:
+                save_state(sync=False)
+            book_copy = deepcopy(book)
         return {
             "transition": None,
-            "book": deepcopy(book),
+            "book": book_copy,
             "event": None,
             "telemetry": {
                 "quote_time": quote_ts,
@@ -1318,7 +1354,6 @@ def evaluate_live_transition(
             from holdingStocks.watch_config import is_signal_window
 
         if not is_signal_window(now):
-            book = force_book if force_book is not None else get_book(strategy_id, symbol)
             sess_closed = _session_of(quote_ts or eval_t)
             official_break = _official_buy_from_open(
                 day_open, entry_pct=entry_pct, tick=tick
@@ -1328,27 +1363,34 @@ def evaluate_live_transition(
             except (TypeError, ValueError):
                 open_closed = 0.0
             official = open_closed if (open_fill and open_closed > 0) else official_break
-            if official and _void_today_unprinted_long(
-                book, official_buy=official, session=sess_closed
-            ):
-                out["skipped"] = "unprinted_buy_void"
+            with _LOCK:
+                book = force_book if force_book is not None else get_book(strategy_id, symbol)
+                voided = bool(
+                    official
+                    and _void_today_unprinted_long(
+                        book, official_buy=official, session=sess_closed
+                    )
+                )
+                if voided:
+                    out["skipped"] = "unprinted_buy_void"
+                    if persist and force_book is None:
+                        _drop_today_buy_events(strategy_id, symbol, sess_closed)
+                else:
+                    out["skipped"] = "closed_session"
+                mark_book(book, last, quote_ts=quote_ts)
+                out["book"] = deepcopy(book)
                 if persist and force_book is None:
-                    _drop_today_buy_events(strategy_id, symbol, sess_closed)
-            else:
-                out["skipped"] = "closed_session"
-            mark_book(book, last, quote_ts=quote_ts)
-            out["book"] = book
-            if persist and force_book is None:
-                save_state()
+                    save_state(sync=voided)
             return out
 
     if is_quote_stale(quote_ts, now=now, stale_after=stale_lim):
         out["skipped"] = "stale_quote"
-        book = force_book if force_book is not None else get_book(strategy_id, symbol)
-        mark_book(book, last, quote_ts=quote_ts)
-        out["book"] = book
-        if persist and force_book is None:
-            save_state()
+        with _LOCK:
+            book = force_book if force_book is not None else get_book(strategy_id, symbol)
+            mark_book(book, last, quote_ts=quote_ts)
+            out["book"] = deepcopy(book)
+            if persist and force_book is None:
+                save_state(sync=False)
         return out
 
     age = quote_age_seconds(quote_ts, now=now)
@@ -1614,9 +1656,14 @@ def apply_book_to_row(row: dict[str, Any], book: dict[str, Any]) -> None:
 
 def reset_memory_for_tests() -> None:
     """测试用：清内存缓存（不删文件，由测试控制文件）。"""
-    global _STATE
+    global _STATE, _STATE_DIRTY, _STATE_REV, _STATE_GEN, _WRITTEN_GEN, _EVENTS_REV
     with _LOCK:
         _STATE = None
+        _STATE_DIRTY = False
+        _STATE_REV = 0
+        _STATE_GEN = 0
+        _WRITTEN_GEN = 0
+        _EVENTS_REV = 0
 
 
 def snapshot_books(strategy_id: str) -> dict[str, dict[str, Any]]:

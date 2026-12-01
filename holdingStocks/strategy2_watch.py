@@ -693,7 +693,7 @@ def get_strategy2_chart_data(code: str, name: str = "", is_sector: bool = False)
             )
         )
 
-    cz = CZSC(bars)
+    cz = CZSC(bars, max_bi_num=200)
     bis = cz.bi_list
 
     dates = [b.dt.strftime("%Y-%m-%d") for b in bars]
@@ -1095,6 +1095,7 @@ def fetch_tx_quote_summary(symbol: str) -> dict[str, Any]:
             high_px = float(parts[33]) if len(parts) > 33 and parts[33] else 0.0
             low_px = float(parts[34]) if len(parts) > 34 and parts[34] else 0.0
             turnover = float(parts[37]) if len(parts) > 37 and parts[37] else 0.0
+            turnover_pct = float(parts[38]) if len(parts) > 38 and parts[38] else None
             if last_price > 0:
                 return {
                     "symbol": symbol,
@@ -1111,6 +1112,8 @@ def fetch_tx_quote_summary(symbol: str) -> dict[str, Any]:
                     "prev_close": round(prev_close, digits),
                     "volume": vol,
                     "turnover": turnover,
+                    "amount_yi": round(turnover / 10000.0, 2) if turnover > 0 else 0.0,
+                    "turnover_pct": round(turnover_pct, 2) if turnover_pct is not None else None,
                 }
     except Exception:
         pass
@@ -1168,6 +1171,7 @@ def fetch_chan_kline(
     period: str = "daily",
     *,
     quote: dict[str, Any] | None = None,
+    intraday_count: int = 5000,
 ) -> pd.DataFrame:
     """按周期获取K线数据（抗 501/WAF 熔断 + 腾讯/东财/新浪多源自动切换，含今日实时日K合成）。"""
     if period == "daily":
@@ -1197,14 +1201,14 @@ def fetch_chan_kline(
     elif period == "30m":
         rows = fetch_kline_rows(symbol, "30m", count=640)
     elif period == "intraday":
-        rows = fetch_kline_rows(symbol, "intraday", count=240)
+        rows = fetch_kline_rows(symbol, "intraday", count=max(240, int(intraday_count)))
     else:
         rows = []
     return pd.DataFrame(rows)
 
 
 def _extract_czsc_zs_boxes(bis: list[Any], fmt: str, digits: int) -> list[dict[str, Any]]:
-    """完全基于 czsc.ZS 提取连续 3 笔核心中枢并随震荡笔延伸，脱离笔不并入中枢。"""
+    """完全基于 czsc.ZS 提取连续 3 笔核心中枢并随震荡笔延伸；当后续 3 笔形成明显高/低位新中枢时自动分拆。"""
     zs_boxes: list[dict[str, Any]] = []
     idx = 0
     while idx + 2 < len(bis):
@@ -1224,9 +1228,24 @@ def _extract_czsc_zs_boxes(bis: list[Any], fmt: str, digits: int) -> list[dict[s
         while k < len(bis):
             b = bis[k]
             next_b = bis[k + 1] if k + 1 < len(bis) else None
+            # 若后续 3 笔 [k..k+2] 已整体上移或下移并构成新的有效 3 笔中枢（新中枢中轴脱离原 [zd, zg]），在此切分出新中枢
+            if k + 2 < len(bis):
+                try:
+                    shifted_zs = ZS(bis[k : k + 3])
+                    if shifted_zs.is_valid():
+                        s_zz = float(shifted_zs.zz)
+                        if s_zz > zg_val or s_zz < zd_val:
+                            break
+                except Exception:
+                    pass
+            # 若本笔离开中枢后下一笔仍未回到原中枢区间，本笔属于离开段，不并入当前中枢
             if float(b.high) > zg_val and next_b is not None and float(next_b.low) > zg_val:
                 break
             if float(b.low) < zd_val and next_b is not None and float(next_b.high) < zd_val:
+                break
+            # 末端最后一笔若单边远离中枢（超过一倍中枢高度且尚未折返），同样视为离开段
+            zs_height = max(zg_val - zd_val, 1e-6)
+            if next_b is None and (float(b.high) - zg_val > zs_height or zd_val - float(b.low) > zs_height):
                 break
             if float(b.low) <= zg_val and float(b.high) >= zd_val:
                 try:
@@ -1458,11 +1477,17 @@ def _extract_czsc_structural_markers(
     return markers
 
 
-def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str, Any]:
+def get_chan_analysis_chart_data(
+    query: str,
+    period: str = "daily",
+    *,
+    quote: dict[str, Any] | None = None,
+    intraday_count: int = 5000,
+) -> dict[str, Any]:
     """生成缠论分析全景数据：K线、MA、MACD、笔、中枢、1/2/3类买卖点标记、自动目标位与止损位。"""
     symbol, market, code = parse_chan_symbol(query)
-    quote = fetch_tx_quote_summary(symbol)
-    df = fetch_chan_kline(symbol, period, quote=quote)
+    quote = quote if (quote and float(quote.get("last_price") or 0.0) > 0) else fetch_tx_quote_summary(symbol)
+    df = fetch_chan_kline(symbol, period, quote=quote, intraday_count=intraday_count)
 
     if df.empty or len(df) < 5:
         return {
@@ -1506,7 +1531,7 @@ def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str,
             amount=float(getattr(r, "amount", 0.0) or 0.0)
         ))
 
-    cz = CZSC(bars)
+    cz = CZSC(bars, max_bi_num=200)
     bis = cz.bi_list
 
     fmt = "%Y-%m-%d" if period == "daily" else "%Y-%m-%d %H:%M"
@@ -1671,7 +1696,7 @@ def get_chan_analysis_chart_data(query: str, period: str = "daily") -> dict[str,
         "latest_marker": latest_marker,
         "kline": kline_list,
         "bi_lines": bi_lines,
-        "zs_boxes": [{k: v for k, v in z.items() if k not in ("_start_idx", "_end_idx")} for z in zs_boxes[-10:]],
+        "zs_boxes": [{k: v for k, v in z.items() if k not in ("_start_idx", "_end_idx")} for z in zs_boxes[-30:]],
         "markers": markers,
     }
 

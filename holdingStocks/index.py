@@ -451,12 +451,18 @@ _BOOT_PROGRESS: dict[str, Any] = {
 }
 
 
+def _reset_watch_boot_timer() -> None:
+    """Reset the cold-boot progress elapsed clock when watch boot starts."""
+    global _BOOT_STARTED_AT
+    _BOOT_STARTED_AT = time.perf_counter()
+
+
 def update_boot_progress(stage: str, step: int, percent: int, message: str) -> None:
     global _BOOT_PROGRESS, _WATCH_BOOT_STAGE, _last_watch_snapshot
     if stage not in {"init", "holdings", "primary", "full"}:
         stage = "full"
     _WATCH_BOOT_STAGE = stage
-    elapsed = round(time.perf_counter() - _BOOT_STARTED_AT, 1)
+    elapsed = round(max(0.0, time.perf_counter() - _BOOT_STARTED_AT), 1)
     _BOOT_PROGRESS = {
         "stage": stage,
         "step": step,
@@ -468,9 +474,14 @@ def update_boot_progress(stage: str, step: int, percent: int, message: str) -> N
     with _WATCH_SNAP_LOCK:
         if isinstance(_last_watch_snapshot, dict):
             snap = dict(_last_watch_snapshot)
+            clock_now = _now()
+            prev_ts = int(snap.get("ts") or 0)
+            snap["clock"] = clock_now
+            snap["updatedAt"] = clock_now
+            snap["ts"] = max(prev_ts + 1, int(datetime.now().timestamp() * 1000))
             if percent < 100:
                 snap["boot"] = True
-                snap["bootProgress"] = _BOOT_PROGRESS
+                snap["bootProgress"] = dict(_BOOT_PROGRESS)
             else:
                 snap.pop("boot", None)
                 snap["bootProgress"] = None
@@ -530,7 +541,7 @@ def _scan_watchlist(
     base = primary_watchlist(holdings)
     if not full and _WATCH_BOOT_STAGE == "holdings":
         return _holding_watchlist(holdings)
-    if (not full and _WATCH_BOOT_STAGE == "primary") or STRATEGY_ID == "strategy1":
+    if (not full and _WATCH_BOOT_STAGE == "primary") or STRATEGY_ID in ("strategy1", "etf_strategy"):
         return list(base)
     seen = {_code_key(w["code"]) for w in base}
     out = list(base)
@@ -2156,7 +2167,11 @@ def _stamp_snapshot_liveness(snap: dict[str, Any], *, clock: str | None = None) 
     snap["wechatError"] = bool(wechat_health["consecutive_failures"] or wechat_health.get("outbox_error"))
     snap["wechatSessionInvalid"] = wechat_health["session_invalid"]
     snap["updatedAt"] = clock_now
-    snap["ts"] = int(datetime.now().timestamp() * 1000)
+    snap["ts"] = max(int(snap.get("ts") or 0) + 1, int(datetime.now().timestamp() * 1000))
+    if snap.get("boot") and isinstance(snap.get("bootProgress"), dict):
+        bp = dict(snap["bootProgress"])
+        bp["elapsedSec"] = round(max(0.0, time.perf_counter() - _BOOT_STARTED_AT), 1)
+        snap["bootProgress"] = bp
     phase = market_phase()
     label = market_phase_label(phase)
     snap["phaseKey"] = phase
@@ -2431,8 +2446,11 @@ def _enrich_snapshot_comprehensive_trade_returns(snap: dict[str, Any], *, read_m
             clock=snap.get("clock"), get_quote=get_quote), 代码=r["代码"]) for r in closed]
         closed = closed_trade_rows(model, closed_session,
             market_rows=[*list(_iter_snapshot_price_rows(snap)), *quote_rows])
-        from signal_events import buy_signal_rows
-        buys = buy_signal_rows(model, closed_session, list(_iter_snapshot_price_rows(snap)))
+        if STRATEGY_ID == "etf_strategy":
+            buys = []
+        else:
+            from signal_events import buy_signal_rows
+            buys = buy_signal_rows(model, closed_session, list(_iter_snapshot_price_rows(snap)))
         if snap.get("buySignals") != buys:
             snap["buySignals"] = buys
             changed = True
@@ -2991,9 +3009,12 @@ def publish_watch_snapshot(
     # Retained signals are display data; never feed them back into execution.
     from alert_retention import LIVE_ALERT_RETENTION
     rows = [dict(row) for row in rows]
-    from strategy.watch_universe import removed_self_codes
-    display_strategy_codes = set(strategy_watchlist_codes()) | removed_self_codes(session_today or str(trading_session_date()))
-    LIVE_ALERT_RETENTION.merge(rows, strategy_codes=display_strategy_codes)
+    if STRATEGY_ID == "etf_strategy":
+        LIVE_ALERT_RETENTION.purge_unheld_foreign(set(), set())
+    else:
+        from strategy.watch_universe import removed_self_codes
+        display_strategy_codes = set(strategy_watchlist_codes()) | removed_self_codes(session_today or str(trading_session_date()))
+        LIVE_ALERT_RETENTION.merge(rows, strategy_codes=display_strategy_codes)
     snapshot = build_watch_snapshot(
         rows=rows,
         indices=indices,
@@ -6134,6 +6155,15 @@ def _apply_portfolio_slots(
     occupied = occupied_slot_codes(data)
     free = free_buy_slot_count(data)
     occupied_set = set(occupied)
+    if STRATEGY_ID == "etf_strategy":
+        for r in rows:
+            code = _code_key(str(r.get("代码") or ""))
+            r["槽位占用"] = code in occupied_set and int(r.get("持仓") or 0) > 0
+            r["槽位候选"] = False
+            r["距买点%"] = _buy_distance_pct(r)
+        from watch_config import slot_meta
+
+        return slot_meta(data)
     # 额度绑定 trading_session_date（与日结同源），不是自然日午夜
     session = str(trading_session_date())
     for r in rows:
@@ -8453,7 +8483,7 @@ def fetch_sina_spot(sina: str) -> dict[str, Any] | None:
                 "Referer": "https://finance.sina.com.cn",
                 "User-Agent": "Mozilla/5.0",
             },
-            timeout=8,
+            timeout=(3, 5),
         )
         text = resp.content.decode("gbk", "ignore").strip()
     except Exception:  # noqa: BLE001
@@ -8736,37 +8766,50 @@ def pct_vs_open(open_px: float, px: float) -> float | None:
     return round(float(v), 2)
 
 
-def _fetch_tencent_index(code: str) -> dict[str, Any] | None:
+def _parse_qt_index_lines(text: str) -> dict[str, list[str]]:
+    """Parse key=val lines returned by Tencent qt batch endpoints."""
+    lines_by_code: dict[str, list[str]] = {}
+    for line in (text or "").splitlines():
+        if '="' in line:
+            k = line.split('="')[0].split("_")[-1].lower()
+            lines_by_code[k] = line.split("~")
+    return lines_by_code
+
+
+def _index_quote_from_qt_parts(parts: list[str]) -> dict[str, float] | None:
+    """Extract price and change stats from split Tencent qt fields."""
+    if len(parts) <= 33:
+        return None
     try:
-        import urllib.request
-        for ep in ("https://web.sqt.gtimg.cn", "http://qt.gtimg.cn"):
-            try:
-                url = f"{ep}/q={code.lower()}"
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=1.5) as resp:
-                    text = resp.read().decode("gbk", errors="ignore")
-                    parts = text.split("~")
-                    if len(parts) > 33:
-                        price = float(parts[3])
-                        chg_points = float(parts[31]) if parts[31] else 0.0
-                        chg_pct = float(parts[32]) if parts[32] else 0.0
-                        if price > 0:
-                            return {
-                                "price": price,
-                                "chg_points": chg_points,
-                                "chg_pct": chg_pct,
-                            }
-            except Exception:
-                continue
-    except Exception:
-        pass
-    return None
+        price = float(parts[3])
+        if price <= 0:
+            return None
+        chg_points = float(parts[31]) if parts[31] else 0.0
+        chg_pct = float(parts[32]) if parts[32] else 0.0
+        return {"price": price, "chg_points": chg_points, "chg_pct": chg_pct}
+    except (TypeError, ValueError):
+        return None
+
+
+def _fetch_tencent_index(code: str) -> dict[str, Any] | None:
+    """Fetch a single index quote via market_http with circuit-broken failover."""
+    try:
+        try:
+            from market_http import fetch_qt_lines
+        except ModuleNotFoundError:
+            from holdingStocks.market_http import fetch_qt_lines
+
+        text = fetch_qt_lines(code.lower(), timeout=1.5)
+    except Exception:  # noqa: BLE001
+        return None
+    parts = _parse_qt_index_lines(text).get(code.lower()) or []
+    return _index_quote_from_qt_parts(parts)
 
 
 def fetch_indices() -> list[dict[str, Any]]:
     """拉取盯盘指数（中证全指 / 上证指数 / 深证成指）：最新点数、涨跌点数、涨跌幅。
 
-    优先腾讯批量行情接口（web.sqt.gtimg.cn 毫秒级响应），次选新浪批量，最后备用 akshare。
+    优先腾讯批量行情接口（经 market_http 熔断与多节点切换），次选新浪批量，最后备用 akshare。
     """
     blanks = [
         {
@@ -8780,39 +8823,33 @@ def fetch_indices() -> list[dict[str, Any]]:
         }
         for x in INDEX_WATCH
     ]
-    # 优先腾讯极速批量接口 (通常 <0.15s)
+    # 优先腾讯极速批量接口 (通常 <0.15s)，经 market_http 熔断避免超时域重复堵死
     codes_str = ",".join(x["code"].lower() for x in INDEX_WATCH)
     out: list[dict[str, Any]] = []
     missing: list[dict[str, str]] = []
+    qt_text = ""
     try:
-        import urllib.request
-        url = f"https://web.sqt.gtimg.cn/q={codes_str}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=2.0) as resp:
-            text = resp.read().decode("gbk", errors="ignore")
-            lines_by_code: dict[str, list[str]] = {}
-            for line in text.splitlines():
-                if '="' in line:
-                    k = line.split('="')[0].split("_")[-1].lower()
-                    lines_by_code[k] = line.split("~")
-            for item in INDEX_WATCH:
-                parts = lines_by_code.get(str(item["code"]).lower()) or []
-                if len(parts) > 33:
-                    try:
-                        px = float(parts[3])
-                        if px > 0:
-                            out.append({
-                                "code": item["code"],
-                                "name": item["name"],
-                                "market": item["market"],
-                                "price": px,
-                                "chg_points": float(parts[31]) if parts[31] else 0.0,
-                                "chg_pct": float(parts[32]) if parts[32] else 0.0,
-                                "error": None,
-                            })
-                            continue
-                    except (ValueError, TypeError):
-                        pass
+        try:
+            from market_http import fetch_qt_lines
+        except ModuleNotFoundError:
+            from holdingStocks.market_http import fetch_qt_lines
+
+        qt_text = fetch_qt_lines(codes_str, timeout=2.0)
+        lines_by_code = _parse_qt_index_lines(qt_text)
+        for item in INDEX_WATCH:
+            parts = lines_by_code.get(str(item["code"]).lower()) or []
+            parsed = _index_quote_from_qt_parts(parts)
+            if parsed is not None:
+                out.append({
+                    "code": item["code"],
+                    "name": item["name"],
+                    "market": item["market"],
+                    "price": parsed["price"],
+                    "chg_points": parsed["chg_points"],
+                    "chg_pct": parsed["chg_pct"],
+                    "error": None,
+                })
+            else:
                 missing.append(item)
     except Exception:
         missing = list(INDEX_WATCH)
@@ -8831,7 +8868,7 @@ def fetch_indices() -> list[dict[str, Any]]:
         blank = next((b for b in blanks if b["code"] == item["code"]), item)
         spot = batch.get(str(item["code"]).lower())
         parsed = _index_from_sina_spot(item, spot) if spot else None
-        if parsed is None:
+        if parsed is None and qt_text.strip():
             t_spot = _fetch_tencent_index(item["code"])
             if t_spot:
                 parsed = {
@@ -9220,13 +9257,14 @@ def _collect_quote_runtime_rows(get_quote=None):
         _enrich_comprehensive_trade_return(row, read_model=model)
         rows.append(row)
     # Publish unfilled signals even when execution is blocked by slots/daily quota.
-    signal_slots = dict(slots_for_rows)
-    opened = {t.get("code") for t in model.state.get("trades", [])
-              if str(t.get("side") or "").lower() == "buy"
-              and str(t.get("session") or t.get("time") or "")[:10] == day
-              and not t.get("reset_archived")}
-    signal_slots["buysLeft"] = max(0, dynamic_max_new_symbols_per_session() - len(opened))
-    _annotate_unfilled_buy_signals(rows, signal_slots)
+    if STRATEGY_ID != "etf_strategy":
+        signal_slots = dict(slots_for_rows)
+        opened = {t.get("code") for t in model.state.get("trades", [])
+                  if str(t.get("side") or "").lower() == "buy"
+                  and str(t.get("session") or t.get("time") or "")[:10] == day
+                  and not t.get("reset_archived")}
+        signal_slots["buysLeft"] = max(0, dynamic_max_new_symbols_per_session() - len(opened))
+        _annotate_unfilled_buy_signals(rows, signal_slots)
     return rows
 
 
@@ -9457,47 +9495,74 @@ def collect_rows(
             vs_pct = pct_vs_open(q["open"], q["last"])
             day_chg = q.get("day_chg_pct")
             prev_o, prev_c, prev2_o, prev2_c = _prev_bars_from_daily(daily, q["session"])
-            f1p = _factor1_binding_params()
-            allow_entry, gate_label, prev_shape = _entry_gate_detail(
-                prev_o,
-                prev_c,
-                prev2_o,
-                prev2_c,
-                entry_pct=entry_pct,
-                prev_entry_mode=prev_entry_mode,
-                tick=tick,
-                f1p=f1p,
-            )
             auction_ref = round(float(q["last"]), px_digits)
-            replay = _replay_last_factor_triggers_cached(
-                w["sina"],
-                daily,
-                entry_pct=entry_pct,
-                stop_pct=base_stop_pct,
-                tick=tick,
-                prev_entry_mode=prev_entry_mode,
-                limit_down_pct=limit_down_pct,
-            )
-            overnight_armed_lv = bool(pos_early.get("stop_noted")) and _pos_overnight_high_ok(
-                pos_early,
-                str(q["session"]),
-                t0=bool(w.get("t0")),
-                replay=replay,
-                qty=qty_early,
-            )
-            f26_buy = official_buy_trigger(
-                official_open, entry_pct=entry_pct, tick=tick
-            )
-            f29 = _apply_factor29_auction(
-                quote=q,
-                sticky=sticky,
-                code=code,
-                session=str(q["session"]),
-                official_open=official_open,
-                entry_pct=float(entry_pct),
-                tick=tick,
-                qty=qty_early,
-            )
+            if STRATEGY_ID == "etf_strategy":
+                allow_entry, gate_label, prev_shape = False, "-", "-"
+                replay = {
+                    "holding": False,
+                    "last_buy_date": None,
+                    "last_buy_px": None,
+                    "last_sell_date": None,
+                    "last_sell_px": None,
+                    "last_side": None,
+                    "last_action": None,
+                }
+                overnight_armed_lv = bool(pos_early.get("stop_noted")) and _pos_overnight_high_ok(
+                    pos_early,
+                    str(q["session"]),
+                    t0=bool(w.get("t0")),
+                    replay=replay,
+                    qty=qty_early,
+                )
+                f26_buy = None
+                f29 = {
+                    "hit_buy": False,
+                    "hit_sell": False,
+                    "label": "-",
+                    "path": {},
+                    "fill": None,
+                }
+            else:
+                f1p = _factor1_binding_params()
+                allow_entry, gate_label, prev_shape = _entry_gate_detail(
+                    prev_o,
+                    prev_c,
+                    prev2_o,
+                    prev2_c,
+                    entry_pct=entry_pct,
+                    prev_entry_mode=prev_entry_mode,
+                    tick=tick,
+                    f1p=f1p,
+                )
+                replay = _replay_last_factor_triggers_cached(
+                    w["sina"],
+                    daily,
+                    entry_pct=entry_pct,
+                    stop_pct=base_stop_pct,
+                    tick=tick,
+                    prev_entry_mode=prev_entry_mode,
+                    limit_down_pct=limit_down_pct,
+                )
+                overnight_armed_lv = bool(pos_early.get("stop_noted")) and _pos_overnight_high_ok(
+                    pos_early,
+                    str(q["session"]),
+                    t0=bool(w.get("t0")),
+                    replay=replay,
+                    qty=qty_early,
+                )
+                f26_buy = official_buy_trigger(
+                    official_open, entry_pct=entry_pct, tick=tick
+                )
+                f29 = _apply_factor29_auction(
+                    quote=q,
+                    sticky=sticky,
+                    code=code,
+                    session=str(q["session"]),
+                    official_open=official_open,
+                    entry_pct=float(entry_pct),
+                    tick=tick,
+                    qty=qty_early,
+                )
             official_buy = f26_buy
             if official_buy:
                 open_buy = float(official_buy)
@@ -10074,10 +10139,12 @@ def collect_rows(
             ) <= 0
             # 回放触止损：不再当策略持有（避免「策略持有+已触止损」）
             _paper_hold = bool(
-                _replay_holding and not (hit_stop_show and (signal_ok or hit_path))
+                STRATEGY_ID != "etf_strategy"
+                and _replay_holding
+                and not (hit_stop_show and (signal_ok or hit_path))
             )
             _f22_pre = None
-            if _sold_today_pre or (_replay_holding and hit_stop_show):
+            if STRATEGY_ID != "etf_strategy" and (_sold_today_pre or (_replay_holding and hit_stop_show)):
                 # 因子22：收盘确认后才允许再买（盘中 last 不当收盘）
                 if is_close_confirmed():
                     _f22_pre = _factor22_rebuy_ok(
@@ -10595,22 +10662,39 @@ def collect_rows(
                     buy_time=None,
                     realized=realized if isinstance(realized, dict) else None,
                 )
-                _attach_strategy_pnl_fields(
-                    row0,
-                    w=w,
-                    daily=daily,
-                    q=q,
-                    entry_pct=entry_pct,
-                    stop_pct=base_stop_pct,
-                    tick=tick,
-                    prev_entry_mode=prev_entry_mode,
-                    limit_down_pct=limit_down_pct,
-                )
+                if STRATEGY_ID != "etf_strategy":
+                    _attach_strategy_pnl_fields(
+                        row0,
+                        w=w,
+                        daily=daily,
+                        q=q,
+                        entry_pct=entry_pct,
+                        stop_pct=base_stop_pct,
+                        tick=tick,
+                        prev_entry_mode=prev_entry_mode,
+                        limit_down_pct=limit_down_pct,
+                    )
+                else:
+                    row0.update({
+                        "策略收益%": None,
+                        "策略收益": None,
+                        "综合策略收益%": None,
+                        "综合策略收益": None,
+                        "策略累计持有": False,
+                        "策略累计笔数": None,
+                        "策略模拟状态": "FLAT",
+                        "策略状态": "空仓",
+                    })
                 rows.append(row0)
                 continue
 
             # 纸面回放持有：按虚拟有仓算止损侧信号（不自动成交）；真仓仍用实际 qty
-            paper_active = bool(_paper_hold and qty <= 0 and not _sold_today_pre)
+            if STRATEGY_ID == "etf_strategy":
+                paper_active = False
+                hit_buy = False
+                allow_entry = False
+            else:
+                paper_active = bool(_paper_hold and qty <= 0 and not _sold_today_pre)
             sig_qty = 1 if paper_active else qty
             if paper_active:
                 sig_buy_time = str(replay.get("last_buy_date") or "")[:10] or None
@@ -10869,7 +10953,7 @@ def collect_rows(
                 sticky[code]["stop_touched"] = True
                 if path_touch_stop > 0:
                     sticky[code]["touch_stop"] = float(path_touch_stop)
-            if hit_buy and preview_ok:
+            if STRATEGY_ID != "etf_strategy" and hit_buy and preview_ok:
                 _stamp_buy_touched(
                     sticky,
                     code,
@@ -10878,7 +10962,8 @@ def collect_rows(
                     quote=q,
                 )
             elif (
-                qty > 0
+                STRATEGY_ID != "etf_strategy"
+                and qty > 0
                 and buy_time
                 and str(buy_time).startswith(str(q["session"])[:10])
             ):
@@ -10890,9 +10975,13 @@ def collect_rows(
                     quote=q,
                 )
             entry_for_overlay = bool(
-                allow_entry and preview_ok and signal_ok and open_audit_ok
+                STRATEGY_ID != "etf_strategy"
+                and allow_entry
+                and preview_ok
+                and signal_ok
+                and open_audit_ok
             )
-            if not (_paper_hold and hit_stop_show):
+            if STRATEGY_ID != "etf_strategy" and not (_paper_hold and hit_stop_show):
                 sig = _overlay_buy_signal_on_hold(
                     sig,
                     hit_buy=hit_buy if (signal_ok or not _should_demote_pre_signal(phase_now)) else False,
@@ -10913,6 +11002,21 @@ def collect_rows(
                     and _should_demote_pre_signal(phase_now)
                 ):
                     sig = _demote_pre_signal_window(sig)
+            if STRATEGY_ID == "etf_strategy" and qty <= 0:
+                sig = dict(sig)
+                sig.update({
+                    "alert": "空仓",
+                    "bg_class": "",
+                    "pending_buy": False,
+                    "near_buy": False,
+                    "hit_buy": False,
+                    "持仓状态": "空仓",
+                    "因子侧": "-",
+                    "因子价": None,
+                    "因子触发": "-",
+                    "建议挂单": None,
+                    "挂单说明": "",
+                })
             if qty > 0 and sellable > 0 and sellable < qty:
                 # 部分 T+1：状态标为持有·部分T+1
                 alert = str(sig.get("alert") or "")
@@ -11096,17 +11200,29 @@ def collect_rows(
                 and realized.get("reason") in EXIT_REASONS
             ):
                 row["当日禁买"] = True
-            _attach_strategy_pnl_fields(
-                row,
-                w=w,
-                daily=daily,
-                q=q,
-                entry_pct=entry_pct,
-                stop_pct=base_stop_pct,
-                tick=tick,
-                prev_entry_mode=prev_entry_mode,
-                limit_down_pct=limit_down_pct,
-            )
+            if STRATEGY_ID != "etf_strategy":
+                _attach_strategy_pnl_fields(
+                    row,
+                    w=w,
+                    daily=daily,
+                    q=q,
+                    entry_pct=entry_pct,
+                    stop_pct=base_stop_pct,
+                    tick=tick,
+                    prev_entry_mode=prev_entry_mode,
+                    limit_down_pct=limit_down_pct,
+                )
+            else:
+                row.update({
+                    "策略收益%": None,
+                    "策略收益": None,
+                    "综合策略收益%": None,
+                    "综合策略收益": None,
+                    "策略累计持有": False,
+                    "策略累计笔数": None,
+                    "策略模拟状态": "FLAT",
+                    "策略状态": "空仓",
+                })
             try:
                 from market_sentiment_watch import enrich_first_board_row
 
@@ -11335,7 +11451,8 @@ def collect_rows(
             f"{slot_info.get('occupiedCount', 0)}/{slot_info.get('max', MAX_PORTFOLIO_SLOTS)}"
         )
     # 信号层（触买预警）在成交层（入槽）之后；finalize 再收敛持仓态
-    _annotate_unfilled_buy_signals(rows, slot_info)
+    if STRATEGY_ID != "etf_strategy":
+        _annotate_unfilled_buy_signals(rows, slot_info)
     for r in rows:
         _finalize_position_row(r)
         enrich_signal_single_return(r)
@@ -12063,7 +12180,7 @@ def _finalize_position_row(row: dict[str, Any]) -> None:
             row["因子价"] = row["已触发因子价"]
         return
 
-    if paper and qty <= 0:
+    if paper and qty <= 0 and STRATEGY_ID != "etf_strategy":
         # 已触止损：禁止再标策略持有
         if (
             str(row.get("已触止损") or "") == "是"
@@ -12194,6 +12311,24 @@ def _finalize_position_row(row: dict[str, Any]) -> None:
         return
 
     # 真·空仓：保留 annotate 后的触买信号，勿冲回空仓（未过门不算触买）
+    if STRATEGY_ID == "etf_strategy":
+        if (
+            alert.startswith("已触买")
+            or ALERT_PRICE_NO_GATE in alert
+            or alert.startswith("触买价")
+            or pos in ("待买入", "策略持有")
+        ):
+            row["预警"] = "空仓"
+            row["持仓状态"] = "空仓"
+        row["已触买"] = "否"
+        row["可执行"] = False
+        row["近买点"] = False
+        row["槽位候选"] = False
+        row["当日预警"] = False
+        row["策略回放持有"] = False
+        if str(row.get("bg_class") or "") == "warn-buy":
+            row["bg_class"] = ""
+        return
     if alert.startswith("已触买·") and alert != ALERT_FILLED:
         row["持仓状态"] = "待买入"
         row["可执行"] = True
@@ -12935,7 +13070,7 @@ def _refresh_once(
     scan_sec = time.perf_counter() - started
     if scan_sec > 5.0:
         print(f"[{signal_at}] [SIGNAL_LATENCY] 扫描耗时 {scan_sec:.2f}s，{len(rows)} 只；行情快刷不代表交易信号已刷新")
-    indices = (_QUOTE_RUNTIME_PANELS.get("indices") or (_last_watch_snapshot or {}).get("indices") or []) if _CONDITION_BUY_ACTIVE else fetch_indices_cached()
+    indices = (_QUOTE_RUNTIME_PANELS.get("indices") or (_last_watch_snapshot or {}).get("indices") or []) if _CONDITION_BUY_ACTIVE else (_QUOTE_RUNTIME_PANELS.get("indices") or fetch_indices_cached())
     path, published = publish_watch_snapshot(
         rows,
         indices=indices,
@@ -13357,10 +13492,63 @@ def _condition_draft(w: dict[str, Any], q: dict[str, Any], now: datetime) -> dic
 @paper_mutation
 def _align_active_signal_scope():
     from signal_scope import align_signal_scope
-    from watch_config import strategy_watchlist_codes
+    from watch_config import self_watchlist_codes, strategy_watchlist_codes
+
     data = load_holdings()
-    if align_signal_scope(data, strategy_id=STRATEGY_ID,
-            strategy_codes=strategy_watchlist_codes(data), session=str(trading_session_date())):
+    changed = align_signal_scope(
+        data,
+        strategy_id=STRATEGY_ID,
+        strategy_codes=strategy_watchlist_codes(data),
+        session=str(trading_session_date()),
+    )
+    if STRATEGY_ID == "etf_strategy":
+        from alert_retention import LIVE_ALERT_RETENTION
+
+        positions = data.get("positions")
+        if isinstance(positions, dict):
+            realized = (
+                data.get("realized_today")
+                if isinstance(data.get("realized_today"), dict)
+                else {}
+            )
+            closed = (
+                data.get("closed_today")
+                if isinstance(data.get("closed_today"), dict)
+                else {}
+            )
+            keep_codes = (
+                set(self_watchlist_codes())
+                | {_code_key(k) for k in realized}
+                | {_code_key(k) for k in closed}
+            )
+            for code in list(positions.keys()):
+                pos = positions.get(code)
+                qty = int((pos or {}).get("qty") or 0) if isinstance(pos, dict) else 0
+                if qty <= 0 and _code_key(code) not in keep_codes:
+                    positions.pop(code, None)
+                    changed = True
+                elif qty <= 0 and isinstance(pos, dict) and pos.get("pool"):
+                    pos.pop("pool", None)
+                    changed = True
+            orders = (data.get("condition_buy_orders") or {}).get("orders")
+            if isinstance(orders, dict):
+                for code in list(orders.keys()):
+                    pos = positions.get(code)
+                    qty = int((pos or {}).get("qty") or 0) if isinstance(pos, dict) else 0
+                    if qty <= 0:
+                        orders.pop(code, None)
+                        changed = True
+        sticky = data.get("alert_sticky")
+        if isinstance(sticky, dict):
+            pos_map = data.get("positions") if isinstance(data.get("positions"), dict) else {}
+            for code in list(sticky.keys()):
+                pos = pos_map.get(code)
+                qty = int((pos or {}).get("qty") or 0) if isinstance(pos, dict) else 0
+                if qty <= 0:
+                    sticky.pop(code, None)
+                    changed = True
+        LIVE_ALERT_RETENTION.purge_unheld_foreign(set(), set())
+    if changed:
         save_holdings(data)
 
 
@@ -14566,6 +14754,7 @@ def cmd_watch(args: argparse.Namespace) -> None:
             print(f"[{_now()}] 个股画像每日数据库同步失败（继续）: {e}")
 
     def _watch_cold_boot() -> None:
+        _reset_watch_boot_timer()
         threading.Thread(
             target=_warm_reference_data, name="watch-reference-warmup", daemon=True
         ).start()
@@ -14645,31 +14834,34 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     _WATCH_OVERLAY_READY.set()
             else:
                 _WATCH_OVERLAY_READY.set()
-            try:
-                t1 = time.perf_counter()
-                primary_codes = {_code_key(w["code"]) for w in primary}
-                rest = [
-                    w
-                    for w in _scan_watchlist(full=True)
-                    if _code_key(w["code"]) not in primary_codes
-                ]
-                print(
-                    f"[{_now()}] 后台补齐策略一池 {len(rest)} 只"
-                    f"（session={trading_session_date()} · "
-                    f"已收盘日线截至 {latest_completed_weekday()}）…"
-                )
-                if rest:
-                    # 先并行预热：reseed 缺新浪快照时逐只 _watch_daily 垫昨收
-                    if _CONDITION_BUY_ACTIVE:
-                        threading.Thread(target=_daily_cache_warm, args=(rest,), kwargs={"force": False},
-                            name="other-reference-warm", daemon=True).start()
-                        reseed_live(rest, daily_fallback=False)
-                    else:
-                        _daily_cache_warm(rest, force=False)
-                        reseed_live(rest)
-            except Exception as e:  # noqa: BLE001
-                print(f"[{_now()}] 策略一池补齐失败（并入后按票补拉）: {e}")
-            finally:
+            t1 = time.perf_counter()
+            if STRATEGY_ID != "etf_strategy":
+                try:
+                    primary_codes = {_code_key(w["code"]) for w in primary}
+                    rest = [
+                        w
+                        for w in _scan_watchlist(full=True)
+                        if _code_key(w["code"]) not in primary_codes
+                    ]
+                    print(
+                        f"[{_now()}] 后台补齐策略一池 {len(rest)} 只"
+                        f"（session={trading_session_date()} · "
+                        f"已收盘日线截至 {latest_completed_weekday()}）…"
+                    )
+                    if rest:
+                        # 先并行预热：reseed 缺新浪快照时逐只 _watch_daily 垫昨收
+                        if _CONDITION_BUY_ACTIVE:
+                            threading.Thread(target=_daily_cache_warm, args=(rest,), kwargs={"force": False},
+                                name="other-reference-warm", daemon=True).start()
+                            reseed_live(rest, daily_fallback=False)
+                        else:
+                            _daily_cache_warm(rest, force=False)
+                            reseed_live(rest)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[{_now()}] 策略一池补齐失败（并入后按票补拉）: {e}")
+                finally:
+                    _set_watch_boot_stage("full")
+            else:
                 _set_watch_boot_stage("full")
             report2, _ = safe_refresh()
             _log_watch_snapshot_push(
@@ -14716,12 +14908,18 @@ def cmd_watch(args: argparse.Namespace) -> None:
         f"策略同步: {STRATEGY_NAME} · {_STRATEGY_FACTORS_LABEL}"
     )
     print(
-        "行情: 热池（持仓+默认策略，≤48）SSE+新浪；"
-        "叠加观察池（紫阳等，可至数百只）独立新浪分块轮询、不进信号扫描/不挡启动；"
-        + ("因子26 报价驱动买卖（分钟仅研究回测） · " if _CONDITION_BUY_ACTIVE else "因子26 实仓 1m path-dependent 止损 · ")
+        ("行情: 实盘持仓 + 自选池 SSE+新浪；缠论2(ETF)独立行情分析；"
+         if STRATEGY_ID == "etf_strategy"
+         else "行情: 热池（持仓+默认策略，≤48）SSE+新浪；"
+              "叠加观察池（紫阳等，可至数百只）独立新浪分块轮询、不进信号扫描/不挡启动；")
+        + ("ETF 持仓风险监控（已停用策略1自动买入与预警） · "
+           if STRATEGY_ID == "etf_strategy"
+           else ("因子26 报价驱动买卖（分钟仅研究回测） · "
+                 if _CONDITION_BUY_ACTIVE
+                 else "因子26 实仓 1m path-dependent 止损 · "))
         + f"现价快刷≥{_QUOTE_PATCH_MIN_SEC:.1f}s · "
         f"信号扫描节流≥{_MIN_WATCH_REFRESH_SEC:.0f}s · 无推送保底 {interval}s · "
-        "时钟心跳 2s · 板块在盯盘首屏之后后台加载 · "
+        "时钟心跳 2s · "
         f"快照日志每 {_WATCH_SNAPSHOT_LOG_EVERY} 次 · Ctrl+C 停止"
     )
     print(

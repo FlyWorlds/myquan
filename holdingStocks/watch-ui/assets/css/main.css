@@ -8,6 +8,7 @@
   --bg-color: #16181d;
   --ui-page: #16181d;
   --ui-surface: #22262e;
+  --ui-surface-2: #1c2027;
   --ui-ink: #0f1115;
   --ui-hairline: hsla(0, 0%, 100%, 0.12);
   --ui-hairline-strong: hsla(0, 0%, 100%, 0.22);
@@ -32,6 +33,7 @@
   --bg-color: #fff;
   --ui-page: #f5f7f6;
   --ui-surface: #fff;
+  --ui-surface-2: #f0f2f1;
   --ui-ink: #fafafa;
   --ui-hairline: #e5e5e5;
   --ui-hairline-strong: #d4d4d4;

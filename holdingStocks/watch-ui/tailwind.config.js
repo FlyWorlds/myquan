@@ -12,6 +12,7 @@ export default {
       colors: {
         ui: {
           surface: 'var(--ui-surface)',
+          'surface-2': 'var(--ui-surface-2)',
           page: 'var(--ui-page)',
           ink: 'var(--ui-ink)',
           text: 'var(--ui-text)',

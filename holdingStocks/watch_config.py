@@ -600,7 +600,12 @@ def self_watch_items(
 ) -> list[dict[str, Any]]:
     """公共自选池 → watch_item 列表（带池来源标签）。"""
     out: list[dict[str, Any]] = []
-    thrs = load_strategy1_thr_map() if (strategy_id or STRATEGY_ID) == "strategy1" else load_strategy16_thr_map()
+    sid = strategy_id or STRATEGY_ID
+    thrs = (
+        load_strategy1_thr_map()
+        if sid == "strategy1"
+        else ({} if sid == "etf_strategy" else load_strategy16_thr_map())
+    )
     for code, name in current_self_watchlist():
         c = code_key(code)
         if not c or c == "000000":
@@ -739,6 +744,8 @@ def strategy_watchlist(holdings: dict[str, Any] | None = None) -> list[dict[str,
     """当前默认策略池（始终含公共自选池）。"""
     if STRATEGY_ID == "strategy16":
         return strategy16_watchlist(holdings)
+    if STRATEGY_ID == "etf_strategy":
+        return merge_self_watchlist([], holdings, strategy_id=STRATEGY_ID)
     return strategy1_watchlist(holdings)
 
 
@@ -847,6 +854,9 @@ def meta_for_code(code: str, holdings: dict[str, Any] | None = None) -> dict[str
         thrs = load_strategy1_thr_map()
         pct = float(thrs[c]) if c in thrs else float(DEFAULT_PCT)
         return watch_item(c, name, pct=pct, limit_down_pct=limit_down_pct_of(c))
+    if STRATEGY_ID == "etf_strategy":
+        name, _market = _name_for_code(c, holdings)
+        return watch_item(c, name, pct=float(DEFAULT_PCT), limit_down_pct=limit_down_pct_of(c))
     for w in (*PORTFOLIO_PINNED_WATCHLIST, *WATCHLIST_STRATEGY1):
         if w["code"] == c:
             return w
@@ -894,16 +904,17 @@ def primary_watchlist(holdings: dict[str, Any] | None = None) -> list[dict[str, 
 
 
 def all_active_strategy_codes(holdings: dict[str, Any] | None = None) -> set[str]:
-    """获取所有活跃策略池（策略1、策略16、策略16b等）及自选股的代码并集。"""
+    """获取当前活跃策略池及自选股的代码并集（ETF 分支不加载策略1/16股票池）。"""
     codes = set(strategy_watchlist_codes(holdings))
-    try:
-        codes |= strategy1_codes(holdings)
-    except Exception:
-        pass
-    try:
-        codes |= core_leader_codes()
-    except Exception:
-        pass
+    if STRATEGY_ID != "etf_strategy":
+        try:
+            codes |= strategy1_codes(holdings)
+        except Exception:
+            pass
+        try:
+            codes |= core_leader_codes()
+        except Exception:
+            pass
     try:
         from watch_config import self_watchlist_codes
         codes |= set(self_watchlist_codes())
@@ -914,6 +925,8 @@ def all_active_strategy_codes(holdings: dict[str, Any] | None = None) -> set[str
 
 def overlay_watchlist(holdings: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """叠加观察池（如紫阳真君）：仅新浪批量行情，不占东财 SSE。"""
+    if STRATEGY_ID == "etf_strategy":
+        return []
     primary_codes = {code_key(w["code"]) for w in primary_watchlist(holdings)}
     out: list[dict[str, Any]] = []
     for code in factor28_codes():

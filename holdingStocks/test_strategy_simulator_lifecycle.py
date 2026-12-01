@@ -1129,6 +1129,96 @@ class TestApplyRow(_TmpSim):
         sim.apply_book_to_row(row, sim.get_book("strategy16", "600330"))
         self.assertEqual(row["信号时间"], "09:30:00")
 
+    def test_async_flush_does_not_deadlock_concurrent_sync_save(self) -> None:
+        import threading
+        import runtime_documents
+
+        entered = threading.Event()
+        release = threading.Event()
+        writes: list[tuple[int, str, str]] = []
+        rev = 0
+
+        def fake_write_document(doc_key: str, payload: dict, expected_rev: int) -> int:
+            nonlocal rev
+            if doc_key == "strategy_simulator_state" and len(writes) == 0:
+                entered.set()
+                release.wait(timeout=2.0)
+            rev += 1
+            if doc_key == "strategy_simulator_state":
+                pos = (payload.get("positions") or {}).get("strategy16:600330") or {}
+                writes.append((rev, str(pos.get("state") or ""), str(doc_key)))
+            return rev
+
+        with (
+            mock.patch.object(sim, "_database", return_value=True),
+            mock.patch.object(runtime_documents, "write_document", side_effect=fake_write_document),
+            mock.patch.object(runtime_documents, "read_document", return_value=(0, {})),
+        ):
+            # 1) Non-transition eval schedules background flush (_flush_state_worker holds _WRITE_LOCK)
+            _eval(
+                strategy_id="strategy16",
+                symbol="600330",
+                live_last=9.9,
+                quote_ts="2026-09-23 09:31:00",
+                buy_level=10.5,
+                sell_level=9.5,
+                allow_entry=True,
+            )
+            self.assertTrue(entered.wait(timeout=2.0))
+
+            # 2) Concurrent BUY (sync=True -> acquires _LOCK then waits on _WRITE_LOCK) must NOT deadlock
+            buy_done = threading.Event()
+            buy_exc: list[BaseException] = []
+
+            def run_sync_buy() -> None:
+                try:
+                    _eval(
+                        strategy_id="strategy16",
+                        symbol="600330",
+                        live_last=10.6,
+                        quote_ts="2026-09-23 09:32:00",
+                        buy_level=10.5,
+                        sell_level=9.5,
+                        allow_entry=True,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    buy_exc.append(exc)
+                finally:
+                    buy_done.set()
+
+            t_buy = threading.Thread(target=run_sync_buy)
+            t_buy.start()
+            # Give BUY thread time to enter _LOCK and wait on _WRITE_LOCK, then release worker write #1
+            buy_done.wait(timeout=0.05)
+            release.set()
+
+            t_buy.join(timeout=2.0)
+            self.assertFalse(t_buy.is_alive(), "AB-BA deadlock between _LOCK and _WRITE_LOCK")
+            self.assertEqual(buy_exc, [])
+
+            # 3) Stale quote path stays async (no extra blocking sync write_document while flushing)
+            before_stale = len(writes)
+            res_stale = sim.evaluate_live_transition(
+                strategy_id="strategy16",
+                symbol="600330",
+                live_last=10.6,
+                quote_ts="2026-09-23 09:32:00",
+                now=datetime(2026, 9, 23, 9, 50, 0),
+                stale_after=5.0,
+                buy_level=10.5,
+                sell_level=9.5,
+                allow_entry=True,
+            )
+            self.assertEqual(res_stale["skipped"], "stale_quote")
+
+            flusher = sim._STATE_FLUSHER
+            if flusher is not None:
+                flusher.join(timeout=2.0)
+                self.assertFalse(flusher.is_alive())
+
+            self.assertGreaterEqual(len(writes), before_stale)
+            self.assertEqual(writes[-1][1], "LONG")
+
 
 if __name__ == "__main__":
     unittest.main()

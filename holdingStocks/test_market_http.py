@@ -166,6 +166,67 @@ class TestMarketHttp(unittest.TestCase):
         self.assertEqual(len(em_calls), 2)
         self.assertTrue(mh.get_host_health()["hosts"]["push2his.eastmoney.com"]["tripped"])
 
+    def test_large_intraday_count_prefers_eastmoney_and_caps_sina_datalen(self) -> None:
+        calls: list[str] = []
+
+        def _fake_get(url: str, headers=None, timeout=8.0):
+            calls.append(url)
+            if "push2his.eastmoney.com" in url:
+                return _FakeResp(
+                    200,
+                    json.dumps({
+                        "rc": 0,
+                        "data": {
+                            "klines": [
+                                "2026-11-26 14:25,0.755,0.758,0.760,0.754,12000,900000",
+                                "2026-11-26 14:30,0.758,0.762,0.763,0.757,13000,980000",
+                            ]
+                        },
+                    }),
+                )
+            raise AssertionError(f"Unexpected URL before Eastmoney: {url}")
+
+        with patch.object(mh._session(), "get", side_effect=_fake_get):
+            rows = mh.fetch_kline_rows("sh588170", "intraday", count=5000)
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("push2his.eastmoney.com", calls[0])
+        self.assertIn("klt=5", calls[0])
+        self.assertIn("lmt=5000", calls[0])
+
+        mh.reset_host_breakers()
+        fallback_calls: list[str] = []
+
+        def _fake_em_fail_then_sina(url: str, headers=None, timeout=8.0):
+            fallback_calls.append(url)
+            if "push2his.eastmoney.com" in url:
+                return _FakeResp(501, "WAF 501")
+            if "quotes.sina.cn" in url:
+                return _FakeResp(
+                    200,
+                    json.dumps([
+                        {
+                            "day": "2026-11-26 14:25:00",
+                            "open": "0.755",
+                            "high": "0.760",
+                            "low": "0.754",
+                            "close": "0.758",
+                            "volume": "1200000",
+                        }
+                    ]),
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(mh._session(), "get", side_effect=_fake_em_fail_then_sina):
+            rows_fb = mh.fetch_kline_rows("sh588170", "intraday", count=5000)
+
+        self.assertEqual(len(rows_fb), 1)
+        sina_urls = [u for u in fallback_calls if "quotes.sina.cn" in u]
+        self.assertEqual(len(sina_urls), 1)
+        self.assertIn("scale=5", sina_urls[0])
+        self.assertIn("datalen=1023", sina_urls[0])
+
 
 if __name__ == "__main__":
     unittest.main()

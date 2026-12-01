@@ -40,16 +40,17 @@ class TestLoadHoldingsNoRecursion(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_cold_load_calls_itself_once(self) -> None:
+        from strategy import watch_universe
         real = index.load_holdings
-        with mock.patch.object(index, "HOLDINGS_FILE", self.path), mock.patch.object(
-            index, "load_holdings", wraps=real
-        ) as spy:
+        with mock.patch.object(index, "HOLDINGS_FILE", self.path), \
+             mock.patch.object(watch_universe, "_RUNTIME_SELF_PICKS", (("510300", "沪深300ETF"),)), \
+             mock.patch.object(index, "load_holdings", wraps=real) as spy:
             t0 = time.perf_counter()
             data = index.load_holdings()
             elapsed = time.perf_counter() - t0
         self.assertEqual(spy.call_count, 1, "load_holdings 被 watchlist 回调（递归）")
         self.assertLess(elapsed, 5.0)
-        self.assertTrue(data["positions"], "应为盯盘宇宙补齐空仓位")
+        self.assertIn("510300", data["positions"], "应为自选盯盘标的补齐空仓位")
 
 
 class TestThrMapCache(unittest.TestCase):

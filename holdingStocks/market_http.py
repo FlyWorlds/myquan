@@ -366,9 +366,11 @@ def _fetch_sina_kline(
 ) -> list[dict[str, Any]]:
     scale_map = {"daily": "240", "30m": "30", "intraday": "5"}
     scale = scale_map.get(period, "240")
+    # Sina CN_MarketDataService hard-caps datalen at 1023; larger requests can error or fail.
+    datalen = min(int(count), 1023) if period != "daily" else int(count)
     url = (
         f"https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
-        f"?symbol={symbol}&scale={scale}&ma=no&datalen={count}"
+        f"?symbol={symbol}&scale={scale}&ma=no&datalen={datalen}"
     )
     text = http_get_text(url, timeout=8.0, headers={"Referer": "https://finance.sina.com.cn/"})
     if not text:
@@ -458,6 +460,17 @@ def fetch_kline_rows(
             rows = _fetch_sina_kline(symbol, "daily", count, start_date, vol_multiplier)
         if not rows:
             rows = _fetch_strategy_daily_fallback(symbol, start_date, vol_multiplier)
+        return rows
+
+    if count > 320:
+        # Tencent mkline truncates minute bars around ~320; prefer Eastmoney (~3000-5000) and Sina (1023) first.
+        rows = _fetch_em_kline(symbol, period, count, start_date, vol_multiplier)
+        if not rows:
+            rows = _fetch_sina_kline(symbol, period, count, start_date, vol_multiplier)
+        if not rows:
+            rows = _fetch_qq_minute(symbol, period, count)
+        if not rows:
+            rows = _fetch_qq_minute_fallback(symbol, period, count)
         return rows
 
     rows = _fetch_qq_minute(symbol, period, count)

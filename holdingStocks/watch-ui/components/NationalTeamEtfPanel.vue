@@ -601,9 +601,9 @@ onBeforeUnmount(() => {
           <span
             v-for="b in payload.by_index"
             :key="b.index_name"
-            class="rounded border border-ui-hairline bg-ui-surface-2 px-2 py-0.5"
+            class="rounded border border-ui-hairline bg-ui-surface-2 px-2 py-0.5 text-ui-text-2"
           >
-            {{ b.index_name }}: <strong class="font-mono text-ui-text">{{ fmtNum(b.scale_yi, 0, '亿') }}</strong>
+            <span>{{ b.index_name }}: </span><strong class="font-mono text-ui-text">{{ fmtNum(b.scale_yi, 0, '亿') }}</strong>
             <span :class="colorCls(b.inflow_5d_yi)"> (5日 {{ fmtSigned(b.inflow_5d_yi, 1, '亿') }})</span>
           </span>
         </div>
@@ -617,8 +617,8 @@ onBeforeUnmount(() => {
           国家队宽基 ETF 持仓总表
           <span class="ml-1.5 text-xs font-normal text-ui-text-3">点击任意行切换下方流通规模曲线与前十大持有人明细</span>
         </h3>
-        <div class="flex flex-wrap gap-1.5 text-[11px] text-ui-text-3">
-          <span v-for="src in payload.sources" :key="src.name" class="rounded bg-ui-surface-2 px-2 py-0.5 border border-ui-hairline">
+        <div class="flex flex-wrap gap-1.5 text-[11px] text-ui-text-2">
+          <span v-for="src in payload.sources" :key="src.name" class="rounded bg-ui-surface-2 px-2 py-0.5 border border-ui-hairline text-ui-text-2">
             {{ src.name }}
           </span>
         </div>
@@ -643,17 +643,37 @@ onBeforeUnmount(() => {
             <tr
               v-for="etf in filteredEtfs"
               :key="etf.code"
-              class="cursor-pointer transition-colors hover:bg-ui-surface-2/80"
-              :class="selectedEtf?.code === etf.code ? 'bg-accent/10' : ''"
+              class="cursor-pointer transition-all"
+              :class="
+                selectedEtf?.code === etf.code
+                  ? 'bg-amber-500/15 shadow-[inset_4px_0_0_0_#f59e0b]'
+                  : 'hover:bg-ui-surface-2/80'
+              "
               @click="selectedCode = etf.code"
             >
               <td class="px-3 py-2.5">
                 <div class="flex items-center gap-1.5">
-                  <span class="font-mono font-bold text-ui-text">{{ etf.code }}</span>
-                  <span class="font-medium text-ui-text">{{ etf.name }}</span>
+                  <span
+                    class="inline-block h-2 w-2 rounded-full shrink-0 transition-colors"
+                    :class="selectedEtf?.code === etf.code ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]' : 'bg-transparent'"
+                  />
+                  <span
+                    class="font-mono font-bold"
+                    :class="selectedEtf?.code === etf.code ? 'text-amber-300' : 'text-ui-text'"
+                  >{{ etf.code }}</span>
+                  <span
+                    class="font-medium"
+                    :class="selectedEtf?.code === etf.code ? 'text-amber-200 font-semibold' : 'text-ui-text'"
+                  >{{ etf.name }}</span>
+                  <span
+                    v-if="selectedEtf?.code === etf.code"
+                    class="rounded border border-amber-400/50 bg-amber-500/20 px-1.5 py-0 text-[10px] font-semibold text-amber-300"
+                  >
+                    已选中
+                  </span>
                 </div>
                 <div class="mt-0.5 flex items-center gap-1.5 text-[11px] text-ui-text-3">
-                  <span class="rounded bg-ui-surface-2 px-1.5 py-0.2 border border-ui-hairline">{{ etf.index_name }}</span>
+                  <span class="rounded bg-ui-surface-2 px-1.5 py-0.2 border border-ui-hairline text-ui-text-2">{{ etf.index_name }}</span>
                   <span>{{ etf.exchange }}</span>
                 </div>
               </td>
@@ -726,7 +746,7 @@ onBeforeUnmount(() => {
           <div>
             <div class="flex flex-wrap items-center gap-2">
               <span class="font-mono text-base font-bold text-amber-300">{{ selectedEtf.code }} [{{ selectedEtf.name }}]</span>
-              <span class="rounded bg-ui-surface-2 px-2 py-0.5 text-[11px] text-ui-text-3 border border-ui-hairline">
+              <span class="rounded bg-ui-surface-2 px-2 py-0.5 text-[11px] text-ui-text-2 border border-ui-hairline">
                 {{ selectedEtf.index_name }} · {{ visibleDailySeries.length }} 个交易日
               </span>
             </div>

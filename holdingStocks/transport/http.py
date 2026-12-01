@@ -495,6 +495,25 @@ def build_watch_request_handler(
                     self._send_json({"error": "chan monitor config unavailable", "detail": str(exc)}, status=500)
                 return
 
+            if path == "/api/strategy2/chan-stock/pool":
+                try:
+                    from chan_stock_screener import load_chan_stock_pool
+
+                    pool, from_default = load_chan_stock_pool()
+                    self._send_json({"status": "ok", "pool": pool, "from_default": from_default})
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "chan stock pool unavailable", "detail": str(exc)}, status=500)
+                return
+
+            if path == "/api/strategy2/chan-stock/screen":
+                try:
+                    from chan_stock_screener import ChanStockScreenManager
+
+                    self._send_json(ChanStockScreenManager.get_status())
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": "chan stock screen unavailable", "detail": str(exc)}, status=500)
+                return
+
             if path == "/api/strategy38/payload":
                 try:
                     from strategy38_watch import get_strategy38_watch_payload
@@ -874,6 +893,42 @@ def build_watch_request_handler(
                     payload = json.loads(self.rfile.read(length))
                     saved = save_monitor_config(payload)
                     self._send_json({"status": "ok", **saved})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": str(exc)}, status=500)
+                return
+
+            if self.path.split("?", 1)[0] == "/api/strategy2/chan-stock/pool":
+                if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self._send_json({"error": "禁止跨站写入"}, status=403)
+                    return
+                try:
+                    from chan_stock_screener import save_chan_stock_pool
+
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > 1_000_000:
+                        raise ValueError("Invalid payload size")
+                    payload = json.loads(self.rfile.read(length))
+                    items = payload.get("pool") if isinstance(payload, dict) else payload
+                    saved = save_chan_stock_pool(items)
+                    self._send_json({"status": "ok", "pool": saved})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                except Exception as exc:  # noqa: BLE001
+                    self._send_json({"error": str(exc)}, status=500)
+                return
+
+            if self.path.split("?", 1)[0] == "/api/strategy2/chan-stock/screen":
+                if self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    self._send_json({"error": "禁止跨站写入"}, status=403)
+                    return
+                try:
+                    from chan_stock_screener import ChanStockScreenManager
+
+                    length = int(self.headers.get("Content-Length", "0"))
+                    payload = json.loads(self.rfile.read(length)) if length > 0 else {}
+                    self._send_json(ChanStockScreenManager.start_screen(payload), status=202)
                 except (ValueError, TypeError, json.JSONDecodeError) as exc:
                     self._send_json({"error": str(exc)}, status=400)
                 except Exception as exc:  # noqa: BLE001

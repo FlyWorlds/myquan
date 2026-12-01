@@ -14,10 +14,10 @@ interface StockItem {
 
 interface DrawingItem {
   id: string
-  type: 'hline' | 'segment' | 'target' | 'arrow_up' | 'arrow_down' | 'label'
+  type: 'hline' | 'segment' | 'rect' | 'target' | 'arrow_up' | 'arrow_down' | 'label'
   price: number
   date?: string
-  // 线段起终点坐标
+  // 两点图形起终点坐标（线段 / 矩形）
   startDate?: string
   startPrice?: number
   endDate?: string
@@ -39,9 +39,19 @@ const DEFAULT_STOCKS: StockItem[] = [
   { symbol: 'sh513100', code: '513100', name: '纳指ETF' },
 ]
 
+const props = withDefaults(defineProps<{
+  externalSymbol?: string
+  externalStockName?: string
+  standaloneChart?: boolean
+}>(), {
+  externalSymbol: '',
+  externalStockName: '',
+  standaloneChart: false,
+})
+
 const route = useRoute()
 const stockPool = ref<StockItem[]>([])
-const currentSymbol = ref<string>('sh510300')
+const currentSymbol = ref<string>(props.externalSymbol || 'sh510300')
 const currentPeriod = ref<'daily' | '30m' | 'intraday'>('daily')
 
 // 调色盘与画图工具状态
@@ -55,11 +65,39 @@ const DRAW_COLORS = [
 ]
 const selectedColor = ref<string>('#f59e0b')
 
-type ToolMode = 'pan' | 'hline' | 'segment' | 'target' | 'arrow_up' | 'arrow_down' | 'label'
+type ToolMode = 'pan' | 'hline' | 'segment' | 'rect' | 'target' | 'arrow_up' | 'arrow_down' | 'label'
 const activeTool = ref<ToolMode>('pan')
 const userDrawings = ref<DrawingItem[]>([])
-// 线段绘制暂存状态（记录选定的起点坐标）
+// 两点图形（线段 / 矩形）绘制暂存状态（记录选定的起点坐标）
 const segmentStartPoint = ref<{ date: string; price: number } | null>(null)
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = (hex || '#f59e0b').replace('#', '').trim()
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16)
+    const g = parseInt(clean[1] + clean[1], 16)
+    const b = parseInt(clean[2] + clean[2], 16)
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`
+  }
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16)
+    const g = parseInt(clean.slice(2, 4), 16)
+    const b = parseInt(clean.slice(4, 6), 16)
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`
+    }
+  }
+  return `rgba(245, 158, 11, ${alpha})`
+}
+
+function isWhiteColor(hex: string): boolean {
+  const c = String(hex || '').toLowerCase().replace('#', '').trim()
+  return c === 'ffffff' || c === 'fff' || c === 'e5e7eb' || c === 'f3f4f6' || c === 'f8fafc'
+}
+
+function getDrawingTextColor(col: string): string {
+  return isWhiteColor(col) ? '#9ca3af' : col
+}
 
 // 搜索/添加股票输入
 const showAddInput = ref(false)
@@ -105,6 +143,13 @@ let resizeObserver: ResizeObserver | null = null
 
 // 当前选中标的
 const currentStock = computed(() => {
+  if (props.standaloneChart) {
+    return {
+      symbol: currentSymbol.value,
+      code: currentSymbol.value.replace(/^[a-z]+/, ''),
+      name: chartData.value?.name || props.externalStockName || currentSymbol.value,
+    }
+  }
   return (
     stockPool.value.find((s) => s.symbol === currentSymbol.value) || {
       symbol: currentSymbol.value,
@@ -402,12 +447,20 @@ function saveStockPool(opts: { syncRemote?: boolean } = {}) {
 
 // 持久化用户画图数据
 function loadUserDrawings(symbol: string) {
+  selectedDrawingId.value = null
+  segmentStartPoint.value = null
   if (!import.meta.client) return
   try {
     const key = `chan_drawings_${symbol}`
     const raw = localStorage.getItem(key)
     if (raw) {
-      userDrawings.value = JSON.parse(raw)
+      const parsed = JSON.parse(raw)
+      userDrawings.value = Array.isArray(parsed)
+        ? parsed.map((d: any, i: number) => ({
+            ...d,
+            id: d?.id ? String(d.id) : `${Date.now()}_${i}`,
+          }))
+        : []
       return
     }
   } catch (e) {
@@ -632,6 +685,7 @@ async function loadChartData(opts: { silent?: boolean; preserveZoom?: boolean } 
   } else {
     loading.value = true
     errorMsg.value = ''
+    hideStopLossHover()
   }
 
   try {
@@ -677,11 +731,13 @@ async function loadChartData(opts: { silent?: boolean; preserveZoom?: boolean } 
 
 async function manualRefresh() {
   countdownSec.value = autoRefreshSec.value
-  await Promise.all([
+  const tasks: Promise<any>[] = [
     loadChartData({ silent: Boolean(chartData.value), preserveZoom: true }),
-    refreshPoolQuotes(),
-    fetchMonitorStatus(),
-  ])
+  ]
+  if (!props.standaloneChart) {
+    tasks.push(refreshPoolQuotes(), fetchMonitorStatus())
+  }
+  await Promise.all(tasks)
 }
 
 function startAutoRefreshTimer() {
@@ -729,18 +785,71 @@ const extendedDates = computed(() => {
   return list
 })
 
+const isDrawingMode = ref(false)
+const selectedDrawingId = ref<string | null>(null)
+let userDrawZrRoot: echarts.graphic.Group | null = null
+let isDraggingDrawing = false
+let pendingRenderAfterDrag = false
+let lastDragMovedAt = 0
+
+function enterDrawingMode() {
+  isDrawingMode.value = true
+  activeTool.value = 'pan'
+  segmentStartPoint.value = null
+  selectedDrawingId.value = null
+  syncUserDrawingsGraphic()
+}
+
+function exitDrawingMode() {
+  isDrawingMode.value = false
+  activeTool.value = 'pan'
+  segmentStartPoint.value = null
+  selectedDrawingId.value = null
+  syncUserDrawingsGraphic()
+}
+
 // 画图交互工具处理
 function selectTool(tool: ToolMode) {
+  if (!isDrawingMode.value && tool !== 'pan') {
+    isDrawingMode.value = true
+  }
   activeTool.value = tool
   segmentStartPoint.value = null
-  renderChart()
+  if (tool !== 'pan') {
+    selectedDrawingId.value = null
+  }
+  syncUserDrawingsGraphic()
+}
+
+function handlePickColor(color: string) {
+  selectedColor.value = color
+  if (!isDrawingMode.value || !selectedDrawingId.value) return
+  const target = userDrawings.value.find((d) => d.id === selectedDrawingId.value)
+  if (!target) return
+  target.color = color
+  saveUserDrawings()
+  syncUserDrawingsGraphic()
+}
+
+function handleDeleteSelectedDrawing() {
+  if (!isDrawingMode.value || !selectedDrawingId.value) return
+  const targetId = selectedDrawingId.value
+  const nextList = userDrawings.value.filter((d) => d.id !== targetId)
+  if (nextList.length === userDrawings.value.length) return
+  userDrawings.value = nextList
+  selectedDrawingId.value = null
+  saveUserDrawings()
+  syncUserDrawingsGraphic()
 }
 
 function handleUndoDrawing() {
   if (userDrawings.value.length > 0) {
-    userDrawings.value.pop()
+    const popped = userDrawings.value.pop()
+    if (popped && popped.id === selectedDrawingId.value) {
+      selectedDrawingId.value = null
+    }
     saveUserDrawings()
-    renderChart()
+    syncUserDrawingsGraphic()
   }
 }
 
@@ -749,8 +858,38 @@ function handleClearDrawings() {
   if (confirm('确定清空当前标的的所有自选标记吗？')) {
     userDrawings.value = []
     segmentStartPoint.value = null
+    selectedDrawingId.value = null
     saveUserDrawings()
-    renderChart()
+    syncUserDrawingsGraphic()
+  }
+}
+
+function handleGlobalKeydown(ev: KeyboardEvent) {
+  if (!isDrawingMode.value) return
+  const el = ev.target as HTMLElement | null
+  if (
+    el &&
+    (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
+  ) {
+    return
+  }
+  if (ev.key === 'Delete' || ev.key === 'Backspace') {
+    if (selectedDrawingId.value) {
+      ev.preventDefault()
+      handleDeleteSelectedDrawing()
+    }
+  } else if (ev.key === 'Escape') {
+    if (segmentStartPoint.value) {
+      segmentStartPoint.value = null
+      syncUserDrawingsGraphic()
+    } else if (activeTool.value !== 'pan') {
+      selectTool('pan')
+    } else if (selectedDrawingId.value) {
+      selectedDrawingId.value = null
+      syncUserDrawingsGraphic()
+    } else {
+      exitDrawingMode()
+    }
   }
 }
 
@@ -883,9 +1022,1168 @@ function panRight() {
   applyZoom(newStart, newEnd)
 }
 
+const TOOLTIP_MONO_STYLE =
+  'font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums;'
+
+function signedChangeMeta(diff: number, base: number, digits: number) {
+  const pct = base > 0 ? (diff / base) * 100 : 0
+  const color = diff > 0 ? '#ef4444' : diff < 0 ? '#10b981' : '#94a3b8'
+  const bg =
+    diff > 0
+      ? 'rgba(239, 68, 68, 0.14)'
+      : diff < 0
+      ? 'rgba(16, 185, 129, 0.14)'
+      : 'rgba(148, 163, 184, 0.12)'
+  const sign = diff > 0 ? '+' : ''
+  return {
+    color,
+    bg,
+    pctText: `${sign}${pct.toFixed(2)}%`,
+    diffPctText: `${sign}${diff.toFixed(digits)} (${sign}${pct.toFixed(2)}%)`,
+  }
+}
+
+function tooltipMetricRow(label: string, valueHtml: string, color = '#f8fafc', bold = false): string {
+  const weight = bold ? 600 : 500
+  return `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+    <span style="color:#94a3b8;">${label}</span>
+    <span style="color:${color};font-weight:${weight};${TOOLTIP_MONO_STYLE}">${valueHtml}</span>
+  </div>`
+}
+
+const stopLossHover = ref<{
+  visible: boolean
+  left: number
+  top: number
+}>({
+  visible: false,
+  left: 0,
+  top: 0,
+})
+
+const stopLossTooltipInfo = computed(() => {
+  const stopPx = Number(chartData.value?.stop_loss || 0)
+  if (!stopPx || stopPx <= 0) return null
+  const klines = chartData.value?.kline || []
+  const lastRaw = Number(chartData.value?.last_price ?? klines[klines.length - 1]?.close ?? 0)
+  const lastPx = Number.isFinite(lastRaw) && lastRaw > 0 ? lastRaw : 0
+  const digits = pricePrecision.value
+  const diff = lastPx > 0 ? lastPx - stopPx : 0
+  const dropPct = lastPx > 0 ? (diff / lastPx) * 100 : 0
+  const eps = Math.pow(10, -(digits + 1))
+  const broken = lastPx > 0 && diff < -eps
+  const touched = lastPx > 0 && Math.abs(diff) <= eps
+
+  const target1 = Number(chartData.value?.target1 || 0)
+  const target1Pct = target1 > 0 && lastPx > 0 ? ((target1 - lastPx) / lastPx) * 100 : null
+  const riskReward = Number(chartData.value?.risk_reward || 0)
+
+  return {
+    stopPriceText: stopPx.toFixed(digits),
+    lastPriceText: lastPx > 0 ? `¥${lastPx.toFixed(digits)}` : '--',
+    badgeText:
+      lastPx <= 0
+        ? '止损参考'
+        : touched
+        ? '已触及止损'
+        : broken
+        ? `已跌破 ${Math.abs(dropPct).toFixed(2)}%`
+        : `需跌 ${dropPct.toFixed(2)}%`,
+    distanceLabel: lastPx <= 0 ? '距止损幅度' : broken ? '已低于止损线' : '距止损还要下跌',
+    distanceText:
+      lastPx <= 0
+        ? '--'
+        : touched
+        ? `0.00% (¥${(0).toFixed(digits)})`
+        : `${Math.abs(dropPct).toFixed(2)}% (¥${Math.abs(diff).toFixed(digits)})`,
+    broken,
+    touched,
+    target1Text: target1 > 0 ? `¥${target1.toFixed(digits)}` : null,
+    target1PctText: target1Pct != null ? `${target1Pct >= 0 ? '+' : ''}${target1Pct.toFixed(2)}%` : null,
+    riskRewardText: riskReward > 0 ? `${riskReward}:1` : null,
+  }
+})
+
+function hideStopLossHover() {
+  if (stopLossHover.value.visible) {
+    stopLossHover.value.visible = false
+  }
+}
+
+function updateStopLossHover(px: number, py: number, target?: any) {
+  if (isDraggingDrawing || !myChart || !chartEl.value || !stopLossTooltipInfo.value) {
+    hideStopLossHover()
+    return
+  }
+  const stopPx = Number(chartData.value?.stop_loss || 0)
+  if (!stopPx || stopPx <= 0) {
+    hideStopLossHover()
+    return
+  }
+  const stopPt = myChart.convertToPixel({ seriesIndex: 0 }, [0, stopPx])
+  const stopY = Number(stopPt?.[1])
+  if (!Number.isFinite(stopY)) {
+    hideStopLossHover()
+    return
+  }
+
+  const hostW = chartEl.value.clientWidth || 0
+  const hostH = chartEl.value.clientHeight || 0
+  const inMainGrid = myChart.containPixel({ gridIndex: 0 }, [px, py])
+  const stopVisibleInXBand = myChart.containPixel({ gridIndex: 0 }, [px, stopY])
+  const onStopLine = stopVisibleInXBand && Math.abs(py - stopY) <= 8
+  const targetText = typeof target?.style?.text === 'string' ? target.style.text : ''
+  const hitStopLabelText = targetText.includes('止损')
+  const gridRightX = hostW * 0.97
+  const nearRightLabel = inMainGrid && px >= gridRightX - 130 && py >= stopY - 2 && py <= stopY + 26
+  const shouldShow = onStopLine || hitStopLabelText || nearRightLabel
+
+  const wasVisible = stopLossHover.value.visible
+  if (!shouldShow) {
+    if (wasVisible) {
+      stopLossHover.value.visible = false
+    }
+    return
+  }
+
+  const cardW = 248
+  const cardH = 166
+  let left = px + 14
+  if (left + cardW > hostW - 8) {
+    left = Math.max(8, px - cardW - 14)
+  }
+  let top = py - 22
+  if (top + cardH > hostH - 8) {
+    top = Math.max(8, py - cardH - 12)
+  }
+  if (top < 8) top = 8
+
+  stopLossHover.value = { visible: true, left, top }
+  if (!wasVisible) {
+    myChart.dispatchAction({ type: 'hideTip' })
+  }
+}
+
+/** Build the K-line axis tooltip HTML with latest price pinned in the top hero section. */
+function formatKlineTooltip(params: any, klines: any[], period: string, pDigits: number): string {
+  if (isDraggingDrawing || stopLossHover.value.visible) return ''
+  if (!params || !params.length) return ''
+  const first = params[0]
+  if (String(first.name || '').startsWith('future_')) return ''
+
+  const dateStr = String(first.name ?? '')
+  const dataIndex = Number(first.dataIndex ?? 0)
+  const currentK = klines[dataIndex]
+  const periodLabel = period === 'daily' ? '日K' : period === '30m' ? '30分K' : '分时K'
+
+  let open = 0, close = 0, low = 0, high = 0
+  const kParam = params.find((p: any) => p.seriesName === 'K线')
+  if (kParam && Array.isArray(kParam.value)) {
+    open = Number(kParam.value[1])
+    close = Number(kParam.value[2])
+    low = Number(kParam.value[3])
+    high = Number(kParam.value[4])
+  } else if (currentK) {
+    open = Number(currentK.open)
+    close = Number(currentK.close)
+    low = Number(currentK.low)
+    high = Number(currentK.high)
+  }
+  open = Number.isFinite(open) ? open : 0
+  close = Number.isFinite(close) ? close : 0
+  low = Number.isFinite(low) ? low : 0
+  high = Number.isFinite(high) ? high : 0
+
+  // 计算真实昨收：优先取后端计算好的 prev_close，无则取前日收盘，第一根则以开盘替代
+  const rawPrev = Number(currentK?.prev_close ?? (dataIndex > 0 ? klines[dataIndex - 1]?.close : open))
+  const prevClose = Number.isFinite(rawPrev) ? rawPrev : open
+
+  const dayMeta = signedChangeMeta(close - prevClose, prevClose, pDigits)
+  const bodyMeta = signedChangeMeta(close - open, open, pDigits)
+  const ampPct = prevClose > 0 ? ((high - low) / prevClose) * 100 : 0
+  const openColor = open > prevClose ? '#fca5a5' : open < prevClose ? '#6ee7b7' : '#f8fafc'
+  const heroPriceColor = close === prevClose ? '#f1f5f9' : dayMeta.color
+
+  const footerRows: string[] = [tooltipMetricRow('振幅', `${ampPct.toFixed(2)}%`, '#fbbf24', true)]
+  params.forEach((p: any) => {
+    if (p.seriesName === '成交量' && p.value != null) {
+      const volVal = Array.isArray(p.value) ? p.value[1] : p.value
+      footerRows.push(tooltipMetricRow('成交量', Number(volVal || 0).toLocaleString(), '#f8fafc'))
+    } else if (p.seriesName === 'MACD柱' && p.value != null) {
+      const mNum = Number(p.value)
+      const mCol = mNum >= 0 ? '#ef4444' : '#10b981'
+      footerRows.push(tooltipMetricRow('MACD柱', mNum.toFixed(pDigits), mCol, true))
+    }
+  })
+
+  return `<div style="min-width:214px;line-height:1.35;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+      <span style="color:#38bdf8;font-size:11px;font-weight:600;${TOOLTIP_MONO_STYLE}">${dateStr}</span>
+      <span style="color:#94a3b8;background:rgba(148,163,184,0.12);border-radius:4px;padding:1px 6px;font-size:10px;">${periodLabel}</span>
+    </div>
+    <div style="margin:7px 0 8px 0;padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.04);border:1px solid rgba(148,163,184,0.14);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
+        <div style="display:flex;align-items:baseline;gap:6px;">
+          <span style="font-size:11px;color:#94a3b8;">最新价</span>
+          <span style="font-size:19px;line-height:1.15;font-weight:700;color:${heroPriceColor};${TOOLTIP_MONO_STYLE}">${close.toFixed(pDigits)}</span>
+        </div>
+        <span style="display:inline-flex;align-items:center;padding:2px 7px;border-radius:5px;background:${dayMeta.bg};color:${dayMeta.color};font-size:12px;font-weight:700;${TOOLTIP_MONO_STYLE}">${dayMeta.pctText}</span>
+      </div>
+      <div style="margin-top:6px;padding-top:6px;border-top:1px dashed rgba(148,163,184,0.18);display:flex;flex-direction:column;gap:3px;font-size:11.5px;">
+        ${tooltipMetricRow('当日涨跌', dayMeta.diffPctText, dayMeta.color, true)}
+        ${tooltipMetricRow('实体涨跌', bodyMeta.diffPctText, bodyMeta.color)}
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:5px 16px;font-size:11.5px;">
+      ${tooltipMetricRow('今开', open.toFixed(pDigits), openColor)}
+      ${tooltipMetricRow('最高', high.toFixed(pDigits), '#fb7185')}
+      ${tooltipMetricRow('昨收', prevClose.toFixed(pDigits), '#cbd5e1')}
+      ${tooltipMetricRow('最低', low.toFixed(pDigits), '#34d399')}
+    </div>
+    <div style="margin-top:7px;padding-top:7px;border-top:1px solid rgba(51,65,85,0.85);display:flex;flex-direction:column;gap:4px;font-size:11.5px;">
+      ${footerRows.join('')}
+    </div>
+  </div>`
+}
+
+interface RectHandleSpec {
+  key: 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
+  cursor: string
+  xFactor: 0 | 0.5 | 1
+  yFactor: 0 | 0.5 | 1
+  moveLeft: boolean
+  moveRight: boolean
+  moveTop: boolean
+  moveBottom: boolean
+  dragAxis: true | 'horizontal' | 'vertical'
+}
+
+const RECT_HANDLE_SPECS: RectHandleSpec[] = [
+  { key: 'nw', cursor: 'nwse-resize', xFactor: 0, yFactor: 0, moveLeft: true, moveRight: false, moveTop: true, moveBottom: false, dragAxis: true },
+  { key: 'n', cursor: 'ns-resize', xFactor: 0.5, yFactor: 0, moveLeft: false, moveRight: false, moveTop: true, moveBottom: false, dragAxis: 'vertical' },
+  { key: 'ne', cursor: 'nesw-resize', xFactor: 1, yFactor: 0, moveLeft: false, moveRight: true, moveTop: true, moveBottom: false, dragAxis: true },
+  { key: 'e', cursor: 'ew-resize', xFactor: 1, yFactor: 0.5, moveLeft: false, moveRight: true, moveTop: false, moveBottom: false, dragAxis: 'horizontal' },
+  { key: 'se', cursor: 'nwse-resize', xFactor: 1, yFactor: 1, moveLeft: false, moveRight: true, moveTop: false, moveBottom: true, dragAxis: true },
+  { key: 's', cursor: 'ns-resize', xFactor: 0.5, yFactor: 1, moveLeft: false, moveRight: false, moveTop: false, moveBottom: true, dragAxis: 'vertical' },
+  { key: 'sw', cursor: 'nesw-resize', xFactor: 0, yFactor: 1, moveLeft: true, moveRight: false, moveTop: false, moveBottom: true, dragAxis: true },
+  { key: 'w', cursor: 'ew-resize', xFactor: 0, yFactor: 0.5, moveLeft: true, moveRight: false, moveTop: false, moveBottom: false, dragAxis: 'horizontal' },
+]
+
+function findUserDrawingIdFromTarget(target: any): string | null {
+  let el = target
+  while (el) {
+    if (typeof el.name === 'string' && el.name.startsWith('user_draw:')) {
+      return el.name.slice('user_draw:'.length)
+    }
+    el = el.__hostTarget || el.parent
+  }
+  return null
+}
+
+function resolveDateIndex(dateStr: string | undefined, allDates: string[]): number {
+  if (!dateStr || !allDates.length) return -1
+  const exact = allDates.indexOf(dateStr)
+  if (exact >= 0) return exact
+  if (dateStr.startsWith('future_')) return -1
+  const day = dateStr.slice(0, 10)
+  return allDates.findIndex((dt) => !dt.startsWith('future_') && dt.slice(0, 10) === day)
+}
+
+function datePriceToPixel(dateIdx: number, price: number): [number, number] | null {
+  if (!myChart) return null
+  const pt = myChart.convertToPixel({ seriesIndex: 0 }, [dateIdx, price])
+  if (!Array.isArray(pt) || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return null
+  return [pt[0], pt[1]]
+}
+
+function pixelToDateAndPrice(
+  px: number,
+  py: number,
+  allDates: string[],
+): { idx: number; date: string; price: number } | null {
+  if (!myChart || !allDates.length) return null
+  const gridPt = myChart.convertFromPixel({ seriesIndex: 0 }, [px, py])
+  if (!Array.isArray(gridPt) || !Number.isFinite(gridPt[0]) || !Number.isFinite(gridPt[1])) return null
+  const idx = Math.max(0, Math.min(Math.round(gridPt[0]), allDates.length - 1))
+  const price = Number(Number(gridPt[1]).toFixed(pricePrecision.value))
+  return { idx, date: allDates[idx], price }
+}
+
+function getMainGridBox() {
+  const w = myChart?.getWidth() || chartEl.value?.clientWidth || 0
+  const h = myChart?.getHeight() || chartEl.value?.clientHeight || 0
+  const x = w * 0.04
+  const right = w * 0.97
+  const y = h * 0.035
+  const height = Math.max(10, h * 0.565)
+  return { x, y, width: Math.max(10, right - x), height, right, bottom: y + height }
+}
+
+function beginDrawingDrag() {
+  isDraggingDrawing = true
+  hideStopLossHover()
+  myChart?.dispatchAction({ type: 'hideTip' })
+}
+
+function finishDrawingDrag(id: string, changed: boolean) {
+  isDraggingDrawing = false
+  if (changed) {
+    lastDragMovedAt = performance.now()
+    saveUserDrawings()
+  }
+  selectedDrawingId.value = id
+  if (pendingRenderAfterDrag) {
+    pendingRenderAfterDrag = false
+    renderChart({ preserveZoom: true })
+    return
+  }
+  syncUserDrawingsGraphic()
+}
+
+function formatRectLabel(topPrice: number, bottomPrice: number, digits: number): string {
+  const hi = Math.max(topPrice, bottomPrice)
+  const lo = Math.min(topPrice, bottomPrice)
+  const amp = lo > 0 ? ((hi - lo) / lo) * 100 : 0
+  return `上沿 ¥${hi.toFixed(digits)}\n下沿 ¥${lo.toFixed(digits)} (${amp.toFixed(2)}%)`
+}
+
+function buildRectDrawingGraphic(
+  d: DrawingItem,
+  allDates: string[],
+  digits: number,
+  editing: boolean,
+  interactive: boolean,
+): echarts.graphic.Group | null {
+  if (!d.startDate || d.startPrice == null || !d.endDate || d.endPrice == null) return null
+  const idx1 = resolveDateIndex(d.startDate, allDates)
+  const idx2 = resolveDateIndex(d.endDate, allDates)
+  if (idx1 < 0 || idx2 < 0) return null
+  const p1 = datePriceToPixel(idx1, d.startPrice)
+  const p2 = datePriceToPixel(idx2, d.endPrice)
+  if (!p1 || !p2) return null
+
+  const col = d.color || '#f59e0b'
+  const isWhite = isWhiteColor(col)
+  const textColor = getDrawingTextColor(col)
+  const isSelected = editing && selectedDrawingId.value === d.id
+
+  const xLeft = Math.min(p1[0], p2[0])
+  const xRight = Math.max(p1[0], p2[0])
+  const yTop = Math.min(p1[1], p2[1])
+  const yBottom = Math.max(p1[1], p2[1])
+  const w = Math.max(8, xRight - xLeft)
+  const h = Math.max(8, yBottom - yTop)
+
+  const topPrice = Math.max(d.startPrice, d.endPrice)
+  const bottomPrice = Math.min(d.startPrice, d.endPrice)
+  const spanIdx = Math.abs(idx2 - idx1)
+  const spanPrice = Math.max(0, topPrice - bottomPrice)
+
+  let bodyMoved = false
+  let bodyStartX = xLeft
+  let bodyStartY = yTop
+
+  const wrap = new echarts.graphic.Group({
+    name: `user_draw:${d.id}`,
+    x: 0,
+    y: 0,
+  })
+
+  const bodyGroup = new echarts.graphic.Group({
+    name: 'body-group',
+    x: xLeft,
+    y: yTop,
+    silent: !interactive,
+    draggable: interactive,
+    cursor: interactive ? 'move' : 'crosshair',
+  })
+
+  bodyGroup.add(
+    new echarts.graphic.Rect({
+      name: 'rect-shape',
+      x: 0,
+      y: 0,
+      z: 30,
+      z2: 2,
+      silent: !interactive,
+      cursor: interactive ? 'move' : 'crosshair',
+      shape: { x: 0, y: 0, width: w, height: h },
+      style: {
+        fill: hexToRgba(col, isWhite ? (isSelected ? 0.14 : 0.08) : (isSelected ? 0.22 : 0.14)),
+        stroke: col,
+        lineWidth: isSelected ? 2.2 : 1.3,
+        shadowBlur: isSelected ? 10 : 0,
+        shadowColor: col,
+      },
+    }),
+  )
+
+  bodyGroup.add(
+    new echarts.graphic.Text({
+      name: 'rect-label',
+      x: 6,
+      y: 6,
+      z: 30,
+      z2: 4,
+      silent: true,
+      style: {
+        text: formatRectLabel(topPrice, bottomPrice, digits),
+        fill: textColor,
+        align: 'left',
+        verticalAlign: 'top',
+        font: 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace',
+        backgroundColor: 'rgba(17, 24, 39, 0.86)',
+        padding: [3, 6],
+        borderRadius: 3,
+      },
+    }),
+  )
+
+  if (interactive) {
+    Object.assign(bodyGroup, {
+      ondragstart(this: any) {
+        bodyMoved = false
+        bodyStartX = this.x ?? xLeft
+        bodyStartY = this.y ?? yTop
+        beginDrawingDrag()
+      },
+      ondrag(this: any) {
+        const nx = this.x ?? xLeft
+        const ny = this.y ?? yTop
+        if (Math.hypot(nx - bodyStartX, ny - bodyStartY) > 2) bodyMoved = true
+        const tl = pixelToDateAndPrice(nx, ny, allDates)
+        if (tl) {
+          this.childOfName('rect-label')?.attr('style', {
+            text: formatRectLabel(tl.price, tl.price - spanPrice, digits),
+          })
+        }
+        for (const spec of RECT_HANDLE_SPECS) {
+          wrap.childOfName(`handle-${spec.key}`)?.attr({
+            x: nx + w * spec.xFactor,
+            y: ny + h * spec.yFactor,
+          })
+        }
+      },
+      ondragend(this: any) {
+        const nx = this.x ?? xLeft
+        const ny = this.y ?? yTop
+        if (bodyMoved) {
+          const tl = pixelToDateAndPrice(nx, ny, allDates)
+          if (tl) {
+            const maxStartIdx = Math.max(0, allDates.length - 1 - spanIdx)
+            const leftI = Math.max(0, Math.min(tl.idx, maxStartIdx))
+            const rightI = Math.min(allDates.length - 1, leftI + spanIdx)
+            const newTop = tl.price
+            const newBottom = Number((newTop - spanPrice).toFixed(digits))
+            d.startDate = allDates[leftI]
+            d.endDate = allDates[rightI]
+            d.startPrice = newTop
+            d.endPrice = newBottom
+            d.price = newTop
+            d.text = `矩形 ¥${newBottom.toFixed(digits)} - ¥${newTop.toFixed(digits)}`
+          }
+        }
+        finishDrawingDrag(d.id, bodyMoved)
+      },
+    })
+  }
+
+  wrap.add(bodyGroup)
+
+  // 仅在编辑状态下渲染缩放手柄，预览模式纯净不可编辑
+  if (editing) {
+    for (const spec of RECT_HANDLE_SPECS) {
+      const isCorner = spec.key.length === 2
+      if (!isSelected && !isCorner) continue
+      const hx0 = xLeft + w * spec.xFactor
+      const hy0 = yTop + h * spec.yFactor
+      let handleMoved = false
+      let handleStartX = hx0
+      let handleStartY = hy0
+
+      const handle = new echarts.graphic.Circle({
+        name: `handle-${spec.key}`,
+        x: hx0,
+        y: hy0,
+        z: 30,
+        z2: 12,
+        silent: !interactive,
+        draggable: interactive ? spec.dragAxis : false,
+        cursor: interactive ? spec.cursor : 'crosshair',
+        shape: { cx: 0, cy: 0, r: isSelected ? 5 : 3.5 },
+        style: {
+          fill: isSelected ? '#ffffff' : col,
+          stroke: isSelected ? col : '#111827',
+          lineWidth: isSelected ? 2 : 1,
+          opacity: isSelected ? 1 : 0.78,
+        },
+      })
+
+      if (interactive) {
+        Object.assign(handle, {
+          ondragstart(this: any) {
+            handleMoved = false
+            handleStartX = this.x ?? hx0
+            handleStartY = this.y ?? hy0
+            beginDrawingDrag()
+          },
+          ondrag(this: any) {
+            const curX = spec.moveLeft || spec.moveRight ? (this.x ?? hx0) : hx0
+            const curY = spec.moveTop || spec.moveBottom ? (this.y ?? hy0) : hy0
+            this.attr({ x: curX, y: curY })
+            if (Math.hypot(curX - handleStartX, curY - handleStartY) > 2) handleMoved = true
+
+            const rawX1 = spec.moveLeft ? curX : xLeft
+            const rawX2 = spec.moveRight ? curX : xLeft + w
+            const rawY1 = spec.moveTop ? curY : yTop
+            const rawY2 = spec.moveBottom ? curY : yTop + h
+            const minX = Math.min(rawX1, rawX2)
+            const maxX = Math.max(rawX1, rawX2)
+            const minY = Math.min(rawY1, rawY2)
+            const maxY = Math.max(rawY1, rawY2)
+            const nw = Math.max(4, maxX - minX)
+            const nh = Math.max(4, maxY - minY)
+
+            bodyGroup.attr({ x: minX, y: minY })
+            bodyGroup.childOfName('rect-shape')?.attr('shape', { width: nw, height: nh })
+            const pTop = pixelToDateAndPrice(minX, minY, allDates)
+            const pBot = pixelToDateAndPrice(maxX, maxY, allDates)
+            if (pTop && pBot) {
+              bodyGroup.childOfName('rect-label')?.attr('style', {
+                text: formatRectLabel(pTop.price, pBot.price, digits),
+              })
+            }
+            for (const other of RECT_HANDLE_SPECS) {
+              if (other.key === spec.key) continue
+              wrap.childOfName(`handle-${other.key}`)?.attr({
+                x: minX + nw * other.xFactor,
+                y: minY + nh * other.yFactor,
+              })
+            }
+          },
+          ondragend(this: any) {
+            const curX = spec.moveLeft || spec.moveRight ? (this.x ?? hx0) : hx0
+            const curY = spec.moveTop || spec.moveBottom ? (this.y ?? hy0) : hy0
+            if (handleMoved) {
+              const rawX1 = spec.moveLeft ? curX : xLeft
+              const rawX2 = spec.moveRight ? curX : xLeft + w
+              const rawY1 = spec.moveTop ? curY : yTop
+              const rawY2 = spec.moveBottom ? curY : yTop + h
+              const tl = pixelToDateAndPrice(Math.min(rawX1, rawX2), Math.min(rawY1, rawY2), allDates)
+              const br = pixelToDateAndPrice(Math.max(rawX1, rawX2), Math.max(rawY1, rawY2), allDates)
+              if (tl && br) {
+                let rightI = br.idx
+                if (rightI === tl.idx && allDates.length > 1) {
+                  rightI = Math.min(allDates.length - 1, tl.idx + 1)
+                }
+                const newTop = Math.max(tl.price, br.price)
+                const newBot = Math.min(tl.price, br.price)
+                d.startDate = allDates[tl.idx]
+                d.endDate = allDates[rightI]
+                d.startPrice = newTop
+                d.endPrice = newBot
+                d.price = newTop
+                d.text = `矩形 ¥${newBot.toFixed(digits)} - ¥${newTop.toFixed(digits)}`
+              }
+            }
+            finishDrawingDrag(d.id, handleMoved)
+          },
+        })
+      }
+
+      wrap.add(handle)
+    }
+  }
+
+  return wrap
+}
+
+function buildSegmentDrawingGraphic(
+  d: DrawingItem,
+  allDates: string[],
+  digits: number,
+  editing: boolean,
+  interactive: boolean,
+): echarts.graphic.Group | null {
+  if (!d.startDate || d.startPrice == null || !d.endDate || d.endPrice == null) return null
+  const idx1 = resolveDateIndex(d.startDate, allDates)
+  const idx2 = resolveDateIndex(d.endDate, allDates)
+  if (idx1 < 0 || idx2 < 0) return null
+  const p1 = datePriceToPixel(idx1, d.startPrice)
+  const p2 = datePriceToPixel(idx2, d.endPrice)
+  if (!p1 || !p2) return null
+
+  const col = d.color || '#f59e0b'
+  const textColor = getDrawingTextColor(col)
+  const isSelected = editing && selectedDrawingId.value === d.id
+  const deltaIdx = idx2 - idx1
+  const deltaPrice = d.endPrice - d.startPrice
+
+  let bodyMoved = false
+
+  const wrap = new echarts.graphic.Group({
+    name: `user_draw:${d.id}`,
+    x: 0,
+    y: 0,
+  })
+
+  const segBody = new echarts.graphic.Group({
+    name: 'seg-body',
+    x: 0,
+    y: 0,
+    silent: !interactive,
+    draggable: interactive,
+    cursor: interactive ? 'move' : 'crosshair',
+  })
+
+  segBody.add(
+    new echarts.graphic.Line({
+      name: 'seg-hit',
+      x: 0,
+      y: 0,
+      z: 30,
+      z2: 2,
+      silent: !interactive,
+      cursor: interactive ? 'move' : 'crosshair',
+      shape: { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1] },
+      style: { stroke: 'rgba(0,0,0,0)', lineWidth: 14 },
+    }),
+  )
+  segBody.add(
+    new echarts.graphic.Line({
+      name: 'seg-line',
+      x: 0,
+      y: 0,
+      z: 30,
+      z2: 3,
+      silent: !interactive,
+      cursor: interactive ? 'move' : 'crosshair',
+      shape: { x1: p1[0], y1: p1[1], x2: p2[0], y2: p2[1] },
+      style: {
+        stroke: col,
+        lineWidth: isSelected ? 2.4 : 1.7,
+        shadowBlur: isSelected ? 8 : 0,
+        shadowColor: col,
+      },
+    }),
+  )
+  segBody.add(
+    new echarts.graphic.Text({
+      name: 'seg-label-start',
+      x: p1[0],
+      y: p1[1] - 10,
+      z: 30,
+      z2: 5,
+      silent: true,
+      style: {
+        text: `¥${d.startPrice.toFixed(digits)}`,
+        fill: textColor,
+        align: 'center',
+        verticalAlign: 'bottom',
+        font: 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace',
+        backgroundColor: 'rgba(17, 24, 39, 0.85)',
+        padding: [2, 4],
+        borderRadius: 3,
+      },
+    }),
+  )
+  segBody.add(
+    new echarts.graphic.Text({
+      name: 'seg-label-end',
+      x: p2[0],
+      y: p2[1] - 10,
+      z: 30,
+      z2: 5,
+      silent: true,
+      style: {
+        text: `¥${d.endPrice.toFixed(digits)}`,
+        fill: textColor,
+        align: 'center',
+        verticalAlign: 'bottom',
+        font: 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace',
+        backgroundColor: 'rgba(17, 24, 39, 0.85)',
+        padding: [2, 4],
+        borderRadius: 3,
+      },
+    }),
+  )
+
+  if (interactive) {
+    Object.assign(segBody, {
+      ondragstart() {
+        bodyMoved = false
+        beginDrawingDrag()
+      },
+      ondrag(this: any) {
+        const dx = this.x || 0
+        const dy = this.y || 0
+        if (Math.hypot(dx, dy) > 2) bodyMoved = true
+        wrap.childOfName('handle-start')?.attr({ x: p1[0] + dx, y: p1[1] + dy })
+        wrap.childOfName('handle-end')?.attr({ x: p2[0] + dx, y: p2[1] + dy })
+        const ns = pixelToDateAndPrice(p1[0] + dx, p1[1] + dy, allDates)
+        if (ns) {
+          this.childOfName('seg-label-start')?.attr('style', { text: `¥${ns.price.toFixed(digits)}` })
+          this.childOfName('seg-label-end')?.attr('style', {
+            text: `¥${(ns.price + deltaPrice).toFixed(digits)}`,
+          })
+        }
+      },
+      ondragend(this: any) {
+        const dx = this.x || 0
+        const dy = this.y || 0
+        if (bodyMoved) {
+          const ns = pixelToDateAndPrice(p1[0] + dx, p1[1] + dy, allDates)
+          if (ns) {
+            const minS = Math.max(0, -deltaIdx)
+            const maxS = Math.min(allDates.length - 1, allDates.length - 1 - deltaIdx)
+            const clampedS = Math.max(minS, Math.min(ns.idx, maxS))
+            const clampedE = clampedS + deltaIdx
+            const newEndP = Number((ns.price + deltaPrice).toFixed(digits))
+            d.startDate = allDates[clampedS]
+            d.endDate = allDates[clampedE]
+            d.startPrice = ns.price
+            d.endPrice = newEndP
+            d.price = newEndP
+            d.text = `线段 ¥${ns.price.toFixed(digits)} → ¥${newEndP.toFixed(digits)}`
+          }
+        }
+        finishDrawingDrag(d.id, bodyMoved)
+      },
+    })
+  }
+
+  wrap.add(segBody)
+
+  const makeEndpoint = (which: 'start' | 'end', px0: number, py0: number, otherX: number, otherY: number) => {
+    let epMoved = false
+    let startX = px0
+    let startY = py0
+    const ep = new echarts.graphic.Circle({
+      name: `handle-${which}`,
+      x: px0,
+      y: py0,
+      z: 30,
+      z2: 12,
+      silent: !interactive,
+      draggable: interactive,
+      cursor: interactive ? 'grab' : 'crosshair',
+      shape: { cx: 0, cy: 0, r: !editing ? 2.8 : isSelected ? 5.5 : 4 },
+      style: {
+        fill: editing && isSelected ? '#ffffff' : col,
+        stroke: editing && isSelected ? col : '#111827',
+        lineWidth: editing && isSelected ? 2 : 1,
+      },
+    })
+    if (interactive) {
+      Object.assign(ep, {
+        ondragstart(this: any) {
+          epMoved = false
+          startX = this.x ?? px0
+          startY = this.y ?? py0
+          beginDrawingDrag()
+        },
+        ondrag(this: any) {
+          const hx = this.x ?? px0
+          const hy = this.y ?? py0
+          if (Math.hypot(hx - startX, hy - startY) > 2) epMoved = true
+          const lineShape =
+            which === 'start'
+              ? { x1: hx, y1: hy, x2: otherX, y2: otherY }
+              : { x1: otherX, y1: otherY, x2: hx, y2: hy }
+          segBody.childOfName('seg-hit')?.attr('shape', lineShape)
+          segBody.childOfName('seg-line')?.attr('shape', lineShape)
+          const pt = pixelToDateAndPrice(hx, hy, allDates)
+          if (pt) {
+            segBody.childOfName(`seg-label-${which}`)?.attr({
+              x: hx,
+              y: hy - 10,
+              style: { text: `¥${pt.price.toFixed(digits)}` },
+            })
+          }
+        },
+        ondragend(this: any) {
+          const hx = this.x ?? px0
+          const hy = this.y ?? py0
+          if (epMoved) {
+            const pt = pixelToDateAndPrice(hx, hy, allDates)
+            if (pt) {
+              if (which === 'start') {
+                d.startDate = pt.date
+                d.startPrice = pt.price
+              } else {
+                d.endDate = pt.date
+                d.endPrice = pt.price
+                d.price = pt.price
+              }
+              d.text = `线段 ¥${Number(d.startPrice).toFixed(digits)} → ¥${Number(d.endPrice).toFixed(digits)}`
+            }
+          }
+          finishDrawingDrag(d.id, epMoved)
+        },
+      })
+    }
+    return ep
+  }
+
+  wrap.add(makeEndpoint('start', p1[0], p1[1], p2[0], p2[1]))
+  wrap.add(makeEndpoint('end', p2[0], p2[1], p1[0], p1[1]))
+
+  return wrap
+}
+
+function buildHlineDrawingGraphic(
+  d: DrawingItem,
+  box: ReturnType<typeof getMainGridBox>,
+  allDates: string[],
+  digits: number,
+  editing: boolean,
+  interactive: boolean,
+): echarts.graphic.Group | null {
+  const pt = datePriceToPixel(0, d.price)
+  if (!pt) return null
+  const py = pt[1]
+  const col = d.color || '#f59e0b'
+  const textColor = getDrawingTextColor(col)
+  const isSelected = editing && selectedDrawingId.value === d.id
+  const prefix = d.type === 'target' ? '🎯 目标 ' : ''
+
+  let moved = false
+  let startY = py
+
+  const grp = new echarts.graphic.Group({
+    name: `user_draw:${d.id}`,
+    x: 0,
+    y: py,
+    silent: !interactive,
+    draggable: interactive ? 'vertical' : false,
+    cursor: interactive ? 'ns-resize' : 'crosshair',
+  })
+
+  grp.add(
+    new echarts.graphic.Line({
+      x: 0,
+      y: 0,
+      z: 30,
+      z2: 2,
+      silent: !interactive,
+      cursor: interactive ? 'ns-resize' : 'crosshair',
+      shape: { x1: box.x, y1: 0, x2: box.right, y2: 0 },
+      style: { stroke: 'rgba(0,0,0,0)', lineWidth: 14 },
+    }),
+  )
+  grp.add(
+    new echarts.graphic.Line({
+      x: 0,
+      y: 0,
+      z: 30,
+      z2: 3,
+      silent: !interactive,
+      cursor: interactive ? 'ns-resize' : 'crosshair',
+      shape: { x1: box.x, y1: 0, x2: box.right, y2: 0 },
+      style: {
+        stroke: col,
+        lineWidth: isSelected ? 1.8 : 1.0,
+        lineDash: d.type === 'target' ? [2, 3] : [5, 4],
+        shadowBlur: isSelected ? 6 : 0,
+        shadowColor: col,
+      },
+    }),
+  )
+  grp.add(
+    new echarts.graphic.Text({
+      name: 'hline-label',
+      x: box.right - 6,
+      y: -5,
+      z: 30,
+      z2: 5,
+      silent: !interactive,
+      cursor: interactive ? 'ns-resize' : 'crosshair',
+      style: {
+        text: `${prefix}¥${d.price.toFixed(digits)}`,
+        fill: textColor,
+        align: 'right',
+        verticalAlign: 'bottom',
+        font: 'bold 11px ui-monospace, SFMono-Regular, Menlo, monospace',
+        backgroundColor: 'rgba(17, 24, 39, 0.88)',
+        borderColor: isSelected ? col : undefined,
+        borderWidth: isSelected ? 1 : 0,
+        padding: [2, 5],
+        borderRadius: 3,
+      },
+    }),
+  )
+
+  if (interactive) {
+    Object.assign(grp, {
+      ondragstart(this: any) {
+        moved = false
+        startY = this.y ?? py
+        beginDrawingDrag()
+      },
+      ondrag(this: any) {
+        const clampedY = Math.max(box.y, Math.min(this.y ?? py, box.bottom))
+        this.attr({ x: 0, y: clampedY })
+        if (Math.abs(clampedY - startY) > 2) moved = true
+        const p = pixelToDateAndPrice(box.x, clampedY, allDates)
+        if (p) {
+          this.childOfName('hline-label')?.attr('style', { text: `${prefix}¥${p.price.toFixed(digits)}` })
+        }
+      },
+      ondragend(this: any) {
+        const curY = Math.max(box.y, Math.min(this.y ?? py, box.bottom))
+        if (moved) {
+          const p = pixelToDateAndPrice(box.x, curY, allDates)
+          if (p) {
+            d.price = p.price
+            d.text = `${d.type === 'target' ? '目标价' : '水平线'} ¥${p.price.toFixed(digits)}`
+          }
+        }
+        finishDrawingDrag(d.id, moved)
+      },
+    })
+  }
+
+  return grp
+}
+
+function buildPointDrawingGraphic(
+  d: DrawingItem,
+  allDates: string[],
+  digits: number,
+  editing: boolean,
+  interactive: boolean,
+): echarts.graphic.Group | null {
+  const idx = resolveDateIndex(d.date, allDates)
+  if (idx < 0) return null
+  const pt = datePriceToPixel(idx, d.price)
+  if (!pt) return null
+
+  const col = d.color || '#f59e0b'
+  const isWhite = isWhiteColor(col)
+  const textColor = getDrawingTextColor(col)
+  const isSelected = editing && selectedDrawingId.value === d.id
+  let moved = false
+  let startX = pt[0]
+  let startY = pt[1]
+
+  const grp = new echarts.graphic.Group({
+    name: `user_draw:${d.id}`,
+    x: pt[0],
+    y: pt[1],
+    silent: !interactive,
+    draggable: interactive,
+    cursor: interactive ? 'move' : 'crosshair',
+  })
+
+  if (d.type === 'label') {
+    grp.add(
+      new echarts.graphic.Text({
+        name: 'point-label',
+        x: 0,
+        y: 0,
+        z: 30,
+        z2: 6,
+        silent: !interactive,
+        cursor: interactive ? 'move' : 'crosshair',
+        style: {
+          text: `¥${d.price.toFixed(digits)}`,
+          fill: isWhite ? '#e5e7eb' : '#ffffff',
+          align: 'center',
+          verticalAlign: 'middle',
+          font: 'bold 11px ui-monospace, SFMono-Regular, Menlo, monospace',
+          backgroundColor: isWhite ? 'rgba(17, 24, 39, 0.92)' : col,
+          borderColor: isSelected ? '#ffffff' : isWhite ? '#e5e7eb' : col,
+          borderWidth: isSelected ? 1.8 : isWhite ? 1.2 : 0,
+          padding: [4, 9],
+          borderRadius: 6,
+          shadowBlur: isSelected ? 8 : 0,
+          shadowColor: col,
+        },
+      }),
+    )
+  } else {
+    const isUp = d.type === 'arrow_up'
+    grp.add(
+      new echarts.graphic.Circle({
+        z: 30,
+        z2: 4,
+        silent: !interactive,
+        cursor: interactive ? 'move' : 'crosshair',
+        shape: { cx: 0, cy: 0, r: 15 },
+        style: {
+          fill: isSelected ? hexToRgba(col, 0.16) : 'rgba(0,0,0,0)',
+          stroke: isSelected ? col : 'rgba(0,0,0,0)',
+          lineWidth: isSelected ? 1.5 : 0,
+        },
+      }),
+    )
+    grp.add(
+      new echarts.graphic.Polygon({
+        z: 30,
+        z2: 6,
+        silent: !interactive,
+        cursor: interactive ? 'move' : 'crosshair',
+        shape: {
+          points: isUp
+            ? [[0, -10], [8, 4], [3, 4], [3, 11], [-3, 11], [-3, 4], [-8, 4]]
+            : [[0, 10], [8, -4], [3, -4], [3, -11], [-3, -11], [-3, -4], [-8, -4]],
+        },
+        style: { fill: col, stroke: isSelected ? '#ffffff' : undefined, lineWidth: isSelected ? 1.2 : 0 },
+      }),
+    )
+    grp.add(
+      new echarts.graphic.Text({
+        x: 0,
+        y: isUp ? 14 : -14,
+        z: 30,
+        z2: 6,
+        silent: true,
+        style: {
+          text: isUp ? '多' : '空',
+          fill: textColor,
+          align: 'center',
+          verticalAlign: isUp ? 'top' : 'bottom',
+          font: 'bold 10px sans-serif',
+        },
+      }),
+    )
+  }
+
+  if (interactive) {
+    Object.assign(grp, {
+      ondragstart(this: any) {
+        moved = false
+        startX = this.x ?? pt[0]
+        startY = this.y ?? pt[1]
+        beginDrawingDrag()
+      },
+      ondrag(this: any) {
+        const cx = this.x ?? pt[0]
+        const cy = this.y ?? pt[1]
+        if (Math.hypot(cx - startX, cy - startY) > 2) moved = true
+        if (d.type === 'label') {
+          const res = pixelToDateAndPrice(cx, cy, allDates)
+          if (res) {
+            this.childOfName('point-label')?.attr('style', { text: `¥${res.price.toFixed(digits)}` })
+          }
+        }
+      },
+      ondragend(this: any) {
+        const cx = this.x ?? pt[0]
+        const cy = this.y ?? pt[1]
+        if (moved) {
+          const res = pixelToDateAndPrice(cx, cy, allDates)
+          if (res) {
+            d.date = res.date
+            d.price = res.price
+            if (d.type === 'label') d.text = `标注 ¥${res.price.toFixed(digits)}`
+          }
+        }
+        finishDrawingDrag(d.id, moved)
+      },
+    })
+  }
+
+  return grp
+}
+
+function buildPendingStartPointGraphic(allDates: string[], digits: number): echarts.graphic.Group | null {
+  if (!isDrawingMode.value || !segmentStartPoint.value) return null
+  const idx = resolveDateIndex(segmentStartPoint.value.date, allDates)
+  if (idx < 0) return null
+  const pt = datePriceToPixel(idx, segmentStartPoint.value.price)
+  if (!pt) return null
+
+  const startHint = activeTool.value === 'rect' ? '角点' : '起点'
+  const endHint = activeTool.value === 'rect' ? '点击对角点完成矩形' : '点击终点完成线段'
+  const col = selectedColor.value || '#f59e0b'
+  const textColor = getDrawingTextColor(col)
+
+  const g = new echarts.graphic.Group({ x: pt[0], y: pt[1], silent: true })
+  g.add(
+    new echarts.graphic.Circle({
+      z: 30,
+      z2: 20,
+      silent: true,
+      shape: { cx: 0, cy: 0, r: 6 },
+      style: { fill: col, stroke: '#ffffff', lineWidth: 2 },
+    }),
+  )
+  g.add(
+    new echarts.graphic.Text({
+      x: 0,
+      y: -12,
+      z: 30,
+      z2: 20,
+      silent: true,
+      style: {
+        text: `${startHint} ¥${segmentStartPoint.value.price.toFixed(digits)}\n(${endHint})`,
+        fill: textColor,
+        align: 'center',
+        verticalAlign: 'bottom',
+        font: 'bold 11px ui-monospace, SFMono-Regular, Menlo, monospace',
+        backgroundColor: 'rgba(17, 24, 39, 0.9)',
+        padding: [3, 6],
+        borderRadius: 4,
+      },
+    }),
+  )
+  return g
+}
+
+function syncUserDrawingsGraphic() {
+  if (!myChart || !chartData.value?.kline) return
+  const zr = myChart.getZr()
+  if (!userDrawZrRoot) {
+    userDrawZrRoot = new echarts.graphic.Group()
+  }
+  zr.add(userDrawZrRoot)
+  userDrawZrRoot.removeAll()
+
+  const box = getMainGridBox()
+  userDrawZrRoot.setClipPath(
+    new echarts.graphic.Rect({
+      shape: {
+        x: box.x - 8,
+        y: box.y - 8,
+        width: box.width + 16,
+        height: box.height + 16,
+      },
+    }),
+  )
+
+  const allDates = extendedDates.value
+  const digits = pricePrecision.value
+  const editing = isDrawingMode.value
+  const interactive = editing && activeTool.value === 'pan'
+
+  for (const d of userDrawings.value) {
+    let g: echarts.graphic.Group | null = null
+    if (d.type === 'rect') {
+      g = buildRectDrawingGraphic(d, allDates, digits, editing, interactive)
+    } else if (d.type === 'segment') {
+      g = buildSegmentDrawingGraphic(d, allDates, digits, editing, interactive)
+    } else if (d.type === 'hline' || d.type === 'target') {
+      g = buildHlineDrawingGraphic(d, box, allDates, digits, editing, interactive)
+    } else if (d.type === 'arrow_up' || d.type === 'arrow_down' || d.type === 'label') {
+      g = buildPointDrawingGraphic(d, allDates, digits, editing, interactive)
+    }
+    if (g) userDrawZrRoot.add(g)
+  }
+
+  const pending = buildPendingStartPointGraphic(allDates, digits)
+  if (pending) userDrawZrRoot.add(pending)
+
+  zr.refreshImmediately()
+}
+
 // 渲染 ECharts
 function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (!chartEl.value || !chartData.value || !chartData.value.kline) return
+  if (isDraggingDrawing) {
+    pendingRenderAfterDrag = true
+    return
+  }
 
   let preservedStart: number | null = null
   let preservedEnd: number | null = null
@@ -900,53 +2198,139 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
 
   if (!myChart) {
     myChart = echarts.init(chartEl.value)
-    // 监听图表点击，实现同花顺交互式画图（支持线段两点连接及在右侧留白中划线）
-    myChart.getZr().on('click', (params: any) => {
-      if (activeTool.value === 'pan' || !myChart || !chartData.value) return
+    // 记录 ECharts 动态十字准线 (updateAxisPointer) 实时对应的精确价格与像素坐标，确保点击划线 0 偏移
+    const liveCrosshair: { yVal: number | null; xIdx: number | null; zrX: number; zrY: number } = {
+      yVal: null,
+      xIdx: null,
+      zrX: -1,
+      zrY: -1,
+    }
+    myChart.on('updateAxisPointer', (ev: any) => {
+      if (typeof ev?.x === 'number') liveCrosshair.zrX = ev.x
+      if (typeof ev?.y === 'number') liveCrosshair.zrY = ev.y
+      const axesInfo = Array.isArray(ev?.axesInfo) ? ev.axesInfo : []
+      let foundY: number | null = null
+      let foundX: number | null = null
+      for (const info of axesInfo) {
+        if (info?.axisDim === 'y' && info?.axisIndex === 0 && typeof info?.value === 'number' && Number.isFinite(info.value)) {
+          foundY = info.value
+        } else if (info?.axisDim === 'x' && info?.axisIndex === 0 && typeof info?.value === 'number' && Number.isFinite(info.value)) {
+          foundX = info.value
+        }
+      }
+      liveCrosshair.yVal = foundY
+      liveCrosshair.xIdx = foundX
+    })
 
-      const pointInPixel = [params.offsetX, params.offsetY]
+    // 鼠标经过止损线或右侧止损标签时弹出距离止损线测算卡片
+    myChart.getZr().on('mousemove', (params: any) => {
+      const px = typeof params?.zrX === 'number' ? params.zrX : params?.offsetX
+      const py = typeof params?.zrY === 'number' ? params.zrY : params?.offsetY
+      if (typeof px !== 'number' || typeof py !== 'number') {
+        hideStopLossHover()
+        return
+      }
+      updateStopLossHover(px, py, params?.target)
+    })
+    myChart.getZr().on('globalout', hideStopLossHover)
+    myChart.on('datazoom', () => {
+      hideStopLossHover()
+      syncUserDrawingsGraphic()
+    })
+
+    // 监听图表点击：仅画图模式下支持选中/编辑已有画线或落点新建图形，预览模式完全不可编辑
+    myChart.getZr().on('click', (params: any) => {
+      if (!myChart || !chartData.value || !isDrawingMode.value) return
+      if (activeTool.value === 'pan') {
+        if (performance.now() - lastDragMovedAt < 200) return
+        const hitId = findUserDrawingIdFromTarget(params?.target)
+        if (hitId) {
+          if (selectedDrawingId.value !== hitId) {
+            selectedDrawingId.value = hitId
+            syncUserDrawingsGraphic()
+          }
+        } else if (selectedDrawingId.value !== null) {
+          selectedDrawingId.value = null
+          syncUserDrawingsGraphic()
+        }
+        return
+      }
+
+      const px = typeof params?.zrX === 'number' ? params.zrX : params.offsetX
+      const py = typeof params?.zrY === 'number' ? params.zrY : params.offsetY
+      const pointInPixel = [px, py]
       if (myChart.containPixel({ gridIndex: 0 }, pointInPixel)) {
-        const pointInGrid = myChart.convertFromPixel({ gridIndex: 0 }, pointInPixel)
-        const rawIndex = Math.round(pointInGrid[0])
+        const pointInGrid = myChart.convertFromPixel({ seriesIndex: 0 }, pointInPixel)
+        const rawX = (liveCrosshair.xIdx !== null && Math.abs(px - liveCrosshair.zrX) <= 4)
+          ? liveCrosshair.xIdx
+          : pointInGrid[0]
+        const rawY = (liveCrosshair.yVal !== null && Math.abs(py - liveCrosshair.zrY) <= 4)
+          ? liveCrosshair.yVal
+          : pointInGrid[1]
+        const rawIndex = Math.round(rawX)
         const allDates = extendedDates.value
         const dateIndex = Math.max(0, Math.min(rawIndex, allDates.length - 1))
-        const price = Number(pointInGrid[1].toFixed(pricePrecision.value))
+        const price = Number(Number(rawY).toFixed(pricePrecision.value))
 
         // 确保点击在扩展的全部有效范围中（包含真实 K 线及右侧向左平移留出的空白空隙）
         if (allDates.length > 0) {
           const targetDate = allDates[dateIndex]
           const tool = activeTool.value
 
-          // 1. 线段工具：两点确定一条线段
-          if (tool === 'segment') {
+          // 1. 两点工具：线段 / 矩形（全程走 ZRender 同步重绘，避免 setOption 闪烁）
+          if (tool === 'segment' || tool === 'rect') {
             if (!segmentStartPoint.value) {
-              // 选定线段第 1 个点（起点）
               segmentStartPoint.value = { date: targetDate, price }
-              renderChart()
+              syncUserDrawingsGraphic()
               return
             } else {
-              // 选定线段第 2 个点（终点），完成线段绘制
               const start = segmentStartPoint.value
-              const newDrawing: DrawingItem = {
-                id: `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-                type: 'segment',
-                price: price,
-                startDate: start.date,
-                startPrice: start.price,
-                endDate: targetDate,
-                endPrice: price,
-                color: selectedColor.value,
-                text: `线段 ¥${start.price.toFixed(pricePrecision.value)} → ¥${price.toFixed(pricePrecision.value)}`,
+              if (tool === 'rect') {
+                const startIdx = allDates.indexOf(start.date)
+                const endIdx = dateIndex
+                const leftIdx = startIdx >= 0 ? Math.min(startIdx, endIdx) : endIdx
+                let rightIdx = startIdx >= 0 ? Math.max(startIdx, endIdx) : endIdx
+                if (rightIdx === leftIdx && allDates.length > 1) {
+                  rightIdx = Math.min(allDates.length - 1, leftIdx + 1)
+                }
+                const topPrice = Math.max(start.price, price)
+                const bottomPrice = Math.min(start.price, price)
+                const newDrawing: DrawingItem = {
+                  id: `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+                  type: 'rect',
+                  price: topPrice,
+                  startDate: allDates[leftIdx],
+                  startPrice: topPrice,
+                  endDate: allDates[rightIdx],
+                  endPrice: bottomPrice,
+                  color: selectedColor.value,
+                  text: `矩形 ¥${bottomPrice.toFixed(pricePrecision.value)} - ¥${topPrice.toFixed(pricePrecision.value)}`,
+                }
+                userDrawings.value.push(newDrawing)
+              } else {
+                const newDrawing: DrawingItem = {
+                  id: `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+                  type: 'segment',
+                  price: price,
+                  startDate: start.date,
+                  startPrice: start.price,
+                  endDate: targetDate,
+                  endPrice: price,
+                  color: selectedColor.value,
+                  text: `线段 ¥${start.price.toFixed(pricePrecision.value)} → ¥${price.toFixed(pricePrecision.value)}`,
+                }
+                userDrawings.value.push(newDrawing)
               }
-              userDrawings.value.push(newDrawing)
               segmentStartPoint.value = null
+              selectedDrawingId.value = userDrawings.value[userDrawings.value.length - 1]?.id ?? null
+              activeTool.value = 'pan'
               saveUserDrawings()
-              renderChart()
+              syncUserDrawingsGraphic()
               return
             }
           }
 
-          // 2. 单点画图工具：水平线、目标位、箭头、标签（均支持落在右侧空隙中）
+          // 2. 单点画图工具：水平线、目标位、箭头、标签（直接通过 ZRender 同步显示）
           const newDrawing: DrawingItem = {
             id: `${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
             type: tool as any,
@@ -965,8 +2349,10 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
                 : `标注 ¥${price.toFixed(pricePrecision.value)}`,
           }
           userDrawings.value.push(newDrawing)
+          selectedDrawingId.value = newDrawing.id
+          activeTool.value = 'pan'
           saveUserDrawings()
-          renderChart()
+          syncUserDrawingsGraphic()
         }
       }
     })
@@ -1049,8 +2435,8 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
           color: isLatest ? '#fbbf24' : '#9ca3af',
           fontSize: isLatest ? 12 : 10,
           fontWeight: isLatest ? 'bold' : 'normal',
-          backgroundColor: isLatest ? 'rgba(17, 24, 39, 0.85)' : 'transparent',
-          padding: isLatest ? [3, 6] : 0,
+          backgroundColor: 'rgba(17, 24, 39, 0.85)',
+          padding: isLatest ? [3, 6] : [2, 5],
           borderRadius: 4,
           formatter: isLatest
             ? `★ 最新核心中枢\nZG: ${zgStr}\nZD: ${zdStr}`
@@ -1097,7 +2483,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (chartData.value.target1) {
     levelMarkLines.push({
       yAxis: chartData.value.target1,
-      lineStyle: { color: '#10b981', type: 'dashed', width: 1.8 },
+      lineStyle: { color: '#10b981', type: 'dashed', width: 0.8 },
       label: {
         show: true,
         formatter: `🎯 目标1 ¥${chartData.value.target1.toFixed(pricePrecision.value)}`,
@@ -1112,7 +2498,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (chartData.value.target2) {
     levelMarkLines.push({
       yAxis: chartData.value.target2,
-      lineStyle: { color: '#059669', type: 'dotted', width: 1.5 },
+      lineStyle: { color: '#059669', type: 'dotted', width: 0.8 },
       label: {
         show: true,
         formatter: `🚀 目标2 ¥${chartData.value.target2.toFixed(pricePrecision.value)}`,
@@ -1130,7 +2516,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (chartData.value.stop_loss) {
     levelMarkLines.push({
       yAxis: chartData.value.stop_loss,
-      lineStyle: { color: '#ef4444', type: 'dashed', width: 1.8 },
+      lineStyle: { color: '#ef4444', type: 'dashed', width: 0.8 },
       label: {
         show: true,
         formatter: `🛡️ 止损 ¥${chartData.value.stop_loss.toFixed(pricePrecision.value)}`,
@@ -1146,162 +2532,14 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
     })
   }
 
-  // 5. 用户交互画图图层（支持线段、水平线、目标位、箭头、标签，价格显示在右侧空隙不遮挡K线）
+  // 5. 用户交互画图与起笔预览均由持久 ZRender 图层 (syncUserDrawingsGraphic) 绘制，防止 setOption 重建闪烁
   const userMarkLines: any[] = []
+  const userMarkAreas: any[] = []
   const userMarkPoints: any[] = []
-  userDrawings.value.forEach((d) => {
-    const col = d.color || '#f59e0b'
-    if (d.type === 'segment' && d.startDate && d.startPrice != null && d.endDate && d.endPrice != null) {
-      // 核心功能：两点线段绘制（支持连入右侧空隙）
-      userMarkLines.push([
-        {
-          coord: [d.startDate, d.startPrice],
-          symbol: 'circle',
-          symbolSize: 6,
-          lineStyle: {
-            color: col,
-            type: 'solid',
-            width: 2.5,
-          },
-          label: {
-            show: true,
-            formatter: `¥${d.startPrice.toFixed(pricePrecision.value)}`,
-            position: 'start',
-            color: col,
-            fontSize: 10,
-            fontWeight: 'bold',
-            backgroundColor: 'rgba(17, 24, 39, 0.75)',
-            padding: [2, 4],
-            borderRadius: 3,
-          },
-        },
-        {
-          coord: [d.endDate, d.endPrice],
-          symbol: 'circle',
-          symbolSize: 6,
-          label: {
-            show: true,
-            formatter: `¥${d.endPrice.toFixed(pricePrecision.value)}`,
-            position: 'end',
-            color: col,
-            fontSize: 10,
-            fontWeight: 'bold',
-            backgroundColor: 'rgba(17, 24, 39, 0.75)',
-            padding: [2, 4],
-            borderRadius: 3,
-          },
-        },
-      ])
-    } else if (d.type === 'hline') {
-      userMarkLines.push({
-        yAxis: d.price,
-        lineStyle: {
-          color: col,
-          type: 'dashed',
-          width: 2,
-        },
-        label: {
-          show: true,
-          position: 'insideEndTop',
-          distance: 6,
-          formatter: `¥${d.price.toFixed(pricePrecision.value)}`,
-          color: col,
-          fontSize: 11,
-          fontWeight: 'bold',
-          backgroundColor: 'rgba(17, 24, 39, 0.75)',
-          padding: [2, 4],
-          borderRadius: 3,
-        },
-      })
-    } else if (d.type === 'target') {
-      userMarkLines.push({
-        yAxis: d.price,
-        lineStyle: { color: col, type: 'dotted', width: 2 },
-        label: {
-          show: true,
-          position: 'insideEndTop',
-          distance: 6,
-          formatter: `🎯 目标 ¥${d.price.toFixed(pricePrecision.value)}`,
-          color: col,
-          fontSize: 11,
-          fontWeight: 'bold',
-          backgroundColor: 'rgba(17, 24, 39, 0.75)',
-          padding: [2, 4],
-          borderRadius: 3,
-        },
-      })
-    } else if (d.type === 'arrow_up') {
-      userMarkPoints.push({
-        coord: [d.date, d.price],
-        symbol: 'arrow',
-        symbolSize: 22,
-        symbolRotate: 0,
-        itemStyle: { color: col },
-        label: {
-          show: true,
-          formatter: '多',
-          position: 'bottom',
-          color: col,
-          fontSize: 10,
-          fontWeight: 'bold',
-        },
-      })
-    } else if (d.type === 'arrow_down') {
-      userMarkPoints.push({
-        coord: [d.date, d.price],
-        symbol: 'arrow',
-        symbolSize: 22,
-        symbolRotate: 180,
-        itemStyle: { color: col },
-        label: {
-          show: true,
-          formatter: '空',
-          position: 'top',
-          color: col,
-          fontSize: 10,
-          fontWeight: 'bold',
-        },
-      })
-    } else if (d.type === 'label') {
-      userMarkPoints.push({
-        coord: [d.date, d.price],
-        symbol: 'roundRect',
-        symbolSize: [78, 24],
-        itemStyle: { color: col, opacity: 0.9 },
-        label: {
-          show: true,
-          formatter: `¥${d.price.toFixed(pricePrecision.value)}`,
-          color: '#fff',
-          fontSize: 11,
-          fontWeight: 'bold',
-        },
-      })
-    }
-  })
 
-  // 如果线段起点已选定，在图表上渲染醒目起点圆点与提示
-  if (segmentStartPoint.value) {
-    userMarkPoints.push({
-      coord: [segmentStartPoint.value.date, segmentStartPoint.value.price],
-      symbol: 'circle',
-      symbolSize: 10,
-      itemStyle: { color: selectedColor.value, borderWidth: 2, borderColor: '#ffffff' },
-      label: {
-        show: true,
-        formatter: `起点 ¥${segmentStartPoint.value.price.toFixed(pricePrecision.value)}\n(点击终点完成线段)`,
-        position: 'top',
-        color: selectedColor.value,
-        fontSize: 11,
-        fontWeight: 'bold',
-        backgroundColor: 'rgba(17, 24, 39, 0.85)',
-        padding: [2, 5],
-        borderRadius: 4,
-      },
-    })
-  }
-
-  // 合并全部图层（按用户勾选开关实时绘制 笔 / 中枢 / 信号）
+  // 合并全部图层（按用户勾选开关实时绘制 笔 / 中枢 / 信号；用户自绘矩形始终保留）
   const allMarkLines = [...(showBiLayer.value ? biMarkLines : []), ...levelMarkLines, ...userMarkLines]
+  const allMarkAreas = [...(showZsLayer.value ? zsMarkAreas : []), ...userMarkAreas]
   const allMarkPoints = [...(showSignalLayer.value ? chanMarkPoints : []), ...userMarkPoints]
 
   const totalPoints = allDates.length
@@ -1324,84 +2562,28 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
     animation: false,
     tooltip: {
       trigger: 'axis',
-      axisPointer: { type: 'cross', lineStyle: { color: '#6b7280', type: 'dashed' } },
-      borderWidth: 1,
-      borderColor: '#374151',
-      backgroundColor: 'rgba(17, 24, 39, 0.95)',
-      textStyle: { color: '#f3f4f6', fontSize: 12 },
-      formatter: (params: any) => {
-        if (!params || !params.length) return ''
-        const first = params[0]
-        if (String(first.name || '').startsWith('future_')) return ''
-        const dateStr = first.name
-        const dataIndex = first.dataIndex
-        const klines = chartData.value?.kline || []
-        const currentK = klines[dataIndex]
-        const pDigits = pricePrecision.value
-
-        let open = 0, close = 0, low = 0, high = 0
-        const kParam = params.find((p: any) => p.seriesName === 'K线')
-        if (kParam && Array.isArray(kParam.value)) {
-          open = Number(kParam.value[1])
-          close = Number(kParam.value[2])
-          low = Number(kParam.value[3])
-          high = Number(kParam.value[4])
-        } else if (currentK) {
-          open = Number(currentK.open)
-          close = Number(currentK.close)
-          low = Number(currentK.low)
-          high = Number(currentK.high)
-        }
-
-        // 计算真实昨收：优先取后端计算好的 prev_close，无则取前日收盘，第一根则以开盘替代
-        const prevClose = Number(
-          currentK?.prev_close ?? (dataIndex > 0 ? klines[dataIndex - 1]?.close : open)
-        )
-
-        // 1. 当日真实涨跌 (vs 昨收 prev_close)
-        const dayDiff = close - prevClose
-        const dayPct = prevClose > 0 ? (dayDiff / prevClose) * 100 : 0
-        const dayColor = dayDiff > 0 ? '#ef4444' : dayDiff < 0 ? '#10b981' : '#9ca3af'
-        const daySign = dayDiff > 0 ? '+' : ''
-
-        // 2. 实体涨跌 (vs 今开 open)
-        const bodyDiff = close - open
-        const bodyPct = open > 0 ? (bodyDiff / open) * 100 : 0
-        const bodyColor = bodyDiff > 0 ? '#ef4444' : bodyDiff < 0 ? '#10b981' : '#9ca3af'
-        const bodySign = bodyDiff > 0 ? '+' : ''
-
-        let res = `<div class="font-bold border-b border-gray-700 pb-1 mb-1.5 flex items-center justify-between text-xs"><span class="text-accent">${dateStr}</span><span style="color:${dayColor}" class="font-mono font-bold">${daySign}${dayPct.toFixed(2)}%</span></div>`
-
-        // 首要展示：当日涨跌（与当日真实涨跌保持一致）
-        res += `<div class="text-xs mb-1">当日涨跌: <strong style="color:${dayColor}" class="font-mono">${daySign}${dayDiff.toFixed(pDigits)} (${daySign}${dayPct.toFixed(2)}%)</strong></div>`
-
-        // 实体涨跌放到当日涨跌正下方
-        res += `<div class="text-xs mb-1.5 text-gray-300">实体涨跌: <span style="color:${bodyColor}" class="font-mono">${bodySign}${bodyDiff.toFixed(pDigits)} (${bodySign}${bodyPct.toFixed(2)}%)</span></div>`
-
-        // 详细开高低收与振幅
-        const ampPct = prevClose > 0 ? ((high - low) / prevClose) * 100 : 0
-        res += `<div class="grid grid-cols-2 gap-x-3 gap-y-0.5 text-xs text-gray-300 pt-1 border-t border-gray-800">
-          <div>今开: <span class="font-mono text-white">${open.toFixed(pDigits)}</span></div>
-          <div>最高: <span class="font-mono text-rose-400">${high.toFixed(pDigits)}</span></div>
-          <div>最新: <span class="font-mono font-bold" style="color:${dayColor}">${close.toFixed(pDigits)}</span></div>
-          <div>最低: <span class="font-mono text-emerald-400">${low.toFixed(pDigits)}</span></div>
-          <div>昨收: <span class="font-mono text-gray-400">${prevClose.toFixed(pDigits)}</span></div>
-          <div>振幅: <span class="font-mono text-amber-300">${ampPct.toFixed(2)}%</span></div>
-        </div>`
-
-        // 副图成交量与MACD柱
-        params.forEach((p: any) => {
-          if (p.seriesName === '成交量' && p.value != null) {
-            const volVal = Array.isArray(p.value) ? p.value[1] : p.value
-            res += `<div class="text-xs text-gray-400 mt-1 pt-1 border-t border-gray-800 flex justify-between"><span>成交量:</span><span class="font-mono text-white">${Number(volVal || 0).toLocaleString()}</span></div>`
-          } else if (p.seriesName === 'MACD柱' && p.value != null) {
-            const mVal = Number(p.value).toFixed(pDigits)
-            const mCol = Number(p.value) >= 0 ? '#ef4444' : '#10b981'
-            res += `<div class="text-xs text-gray-400 flex justify-between"><span>MACD柱:</span><span class="font-mono font-semibold" style="color:${mCol}">${mVal}</span></div>`
-          }
-        })
-        return res
+      confine: true,
+      axisPointer: {
+        type: 'cross',
+        lineStyle: { color: '#6b7280', type: 'dashed' },
+        label: {
+          show: true,
+          precision: pricePrecision.value,
+          backgroundColor: '#1f2937',
+          borderColor: '#4b5563',
+          borderWidth: 1,
+          fontSize: 11,
+        },
       },
+      borderWidth: 1,
+      borderColor: 'rgba(71, 85, 105, 0.78)',
+      backgroundColor: 'rgba(15, 23, 42, 0.95)',
+      padding: [10, 12],
+      extraCssText:
+        'border-radius: 10px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px);',
+      textStyle: { color: '#f3f4f6', fontSize: 12 },
+      formatter: (params: any) =>
+        formatKlineTooltip(params, chartData.value?.kline || [], currentPeriod.value, pricePrecision.value),
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: [
@@ -1513,10 +2695,11 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
         },
         markLine: {
           symbol: ['none', 'none'],
+          emphasis: { lineStyle: { width: 1 } },
           data: allMarkLines,
         },
         markArea: {
-          data: showZsLayer.value ? zsMarkAreas : [],
+          data: allMarkAreas,
         },
         markPoint: {
           data: allMarkPoints,
@@ -1616,6 +2799,7 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   }
 
   myChart.setOption(option, true)
+  syncUserDrawingsGraphic()
 }
 
 // 切换股票
@@ -1646,6 +2830,7 @@ function openExternalQuote(sym: string) {
 watch(
   () => route.query.symbol,
   (nextVal) => {
+    if (props.standaloneChart) return
     const sym = typeof nextVal === 'string' ? nextVal.toLowerCase().trim() : ''
     if (!sym || sym === currentSymbol.value) return
     if (!stockPool.value.some((s) => s.symbol === sym)) {
@@ -1660,21 +2845,53 @@ watch(
   },
 )
 
+watch(
+  () => props.externalSymbol,
+  (nextSym) => {
+    if (!props.standaloneChart) return
+    const sym = String(nextSym || '').toLowerCase().trim()
+    if (!sym) return
+    if (sym !== currentSymbol.value) {
+      currentSymbol.value = sym
+      countdownSec.value = autoRefreshSec.value
+      loadUserDrawings(sym)
+      void loadChartData()
+    } else if (!chartData.value && !loading.value) {
+      loadUserDrawings(sym)
+      void loadChartData()
+    }
+  },
+)
+
 onMounted(() => {
-  initStockPool()
   initRefreshSettings()
-  loadUserDrawings(currentSymbol.value)
-  void loadChartData()
-  void refreshPoolQuotes()
+  if (props.standaloneChart) {
+    if (props.externalSymbol) {
+      currentSymbol.value = props.externalSymbol.toLowerCase().trim()
+    }
+    loadUserDrawings(currentSymbol.value)
+    if (currentSymbol.value) {
+      void loadChartData()
+    }
+  } else {
+    initStockPool()
+    loadUserDrawings(currentSymbol.value)
+    void loadChartData()
+    void refreshPoolQuotes()
+  }
   startAutoRefreshTimer()
 
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', handleVisibilityChange)
   }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', handleGlobalKeydown)
+  }
 
   if (chartEl.value) {
     resizeObserver = new ResizeObserver(() => {
       myChart?.resize()
+      syncUserDrawingsGraphic()
     })
     resizeObserver.observe(chartEl.value)
   }
@@ -1688,7 +2905,15 @@ onBeforeUnmount(() => {
   if (typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', handleVisibilityChange)
   }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleGlobalKeydown)
+  }
   resizeObserver?.disconnect()
+  hideStopLossHover()
+  if (userDrawZrRoot) {
+    myChart?.getZr()?.remove(userDrawZrRoot)
+    userDrawZrRoot = null
+  }
   myChart?.dispose()
   myChart = null
 })
@@ -1699,7 +2924,7 @@ onBeforeUnmount(() => {
     <!-- 标的管理与选择栏 -->
     <div class="card p-3 sm:p-4 rounded-xl border border-ui-hairline bg-ui-surface">
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-2">
+        <div v-if="!props.standaloneChart" class="flex flex-wrap items-center gap-2">
           <span class="text-xs font-semibold text-ui-text-3">关注持仓池:</span>
           <div
             v-for="stk in stockPool"
@@ -1802,6 +3027,7 @@ onBeforeUnmount(() => {
             <span>当前分析:</span>
             <span class="font-bold text-ui-text text-sm">{{ currentStock.name }} ({{ currentStock.code }})</span>
             <label
+              v-if="!props.standaloneChart"
               class="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] cursor-pointer transition-colors select-none"
               :class="
                 isCurrentMonitored
@@ -1892,7 +3118,7 @@ onBeforeUnmount(() => {
           </span>
 
           <span
-            v-if="monitorStatus"
+            v-if="!props.standaloneChart && monitorStatus"
             class="inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px]"
             :class="
               monitorStatus.wechat_health?.session_invalid
@@ -1917,6 +3143,7 @@ onBeforeUnmount(() => {
           </span>
 
           <button
+            v-if="!props.standaloneChart"
             type="button"
             class="rounded-lg border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-[11px] text-ui-text-2 hover:border-accent hover:text-accent transition-colors"
             title="向微信发送一条当前标的的缠论测试推送"
@@ -1927,7 +3154,10 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 微信推送周期与买卖点类型多选配置 -->
-        <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2/60 px-2.5 py-1.5 text-[11px]">
+        <div
+          v-if="!props.standaloneChart"
+          class="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2/60 px-2.5 py-1.5 text-[11px]"
+        >
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="text-ui-text-3 font-medium">微信推送周期(多选):</span>
             <label
@@ -2178,42 +3408,65 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <!-- 中间/右侧：同花顺专业交互画图工具箱与调色板 -->
+        <!-- 中间/右侧：默认处于预览模式；点击「画图」后展开完整画图与编辑工具栏 -->
         <div class="flex flex-wrap items-center gap-2">
-          <!-- 调色板 (提供 6 款经典交易色选择) -->
-          <div class="flex items-center gap-1 rounded-lg bg-ui-surface-2 px-2 py-1 border border-ui-hairline" title="选择画线与标记的颜色">
-            <span class="text-[11px] text-ui-text-3 mr-0.5">颜色:</span>
-            <button
-              v-for="c in DRAW_COLORS"
-              :key="c.value"
-              type="button"
-              class="h-4 w-4 rounded-full transition-transform hover:scale-125"
-              :class="selectedColor === c.value ? 'ring-2 ring-white ring-offset-1 ring-offset-ui-surface scale-110' : 'opacity-70 hover:opacity-100'"
-              :style="{ backgroundColor: c.value }"
-              :title="c.label"
-              @click="selectedColor = c.value"
-            />
-          </div>
-
-          <!-- 工具按钮组 -->
-          <div class="flex items-center gap-1 rounded-lg bg-ui-surface-2 p-0.5 border border-ui-hairline">
-            <button
-              type="button"
-              class="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-all"
-              :class="
-                activeTool === 'pan'
-                  ? 'bg-accent text-white shadow-sm'
-                  : 'text-ui-text-2 hover:text-ui-text'
-              "
-              title="普通漫游与缩放"
-              @click="selectTool('pan')"
+          <button
+            v-if="!isDrawingMode"
+            type="button"
+            class="flex items-center gap-1.5 rounded-lg border border-ui-hairline bg-ui-surface-2 px-3 py-1 text-xs font-semibold text-ui-text hover:border-accent/60 hover:text-accent transition-all shadow-sm"
+            title="开启画图编辑模式（可添加、拖动、放大缩小、改色和删除画线）"
+            @click="enterDrawingMode"
+          >
+            <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11.5 2.5l2 2-7.5 7.5-2.8.8.8-2.8 7.5-7.5z" />
+            </svg>
+            <span>画图</span>
+            <span
+              v-if="userDrawings.length > 0"
+              class="rounded-full bg-accent/15 px-1.5 py-0.5 text-[10px] font-mono text-accent"
             >
-              <span>👆 浏览</span>
-            </button>
+              {{ userDrawings.length }}
+            </span>
+          </button>
+
+          <template v-else>
+            <!-- 调色板 (提供 6 款经典交易色选择) -->
+            <div class="flex items-center gap-1 rounded-lg bg-ui-surface-2 px-2 py-1 border border-ui-hairline" title="选择画线与标记的颜色">
+              <span class="text-[11px] text-ui-text-3 mr-0.5">颜色:</span>
+              <button
+                v-for="c in DRAW_COLORS"
+                :key="c.value"
+                type="button"
+                class="h-4 w-4 rounded-full transition-transform hover:scale-125"
+                :class="selectedColor === c.value ? 'ring-2 ring-white ring-offset-1 ring-offset-ui-surface scale-110' : 'opacity-70 hover:opacity-100'"
+                :style="{ backgroundColor: c.value }"
+                :title="selectedDrawingId ? `${c.label}（点击修改当前选中图形颜色）` : c.label"
+                @click="handlePickColor(c.value)"
+              />
+            </div>
+
+            <!-- 工具按钮组 -->
+            <div class="flex flex-wrap items-center gap-1 rounded-lg bg-ui-surface-2 p-0.5 border border-ui-hairline">
+              <button
+                type="button"
+                class="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all"
+                :class="
+                  activeTool === 'pan'
+                    ? 'bg-accent text-white shadow-sm'
+                    : 'text-ui-text-2 hover:text-ui-text'
+                "
+                title="点击任意画线或矩形即可选中、拖动平移与缩放"
+                @click="selectTool('pan')"
+              >
+                <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3.5 2.5L12 8.2l-3.8.9-1.9 3.6-2.8-10.2z" />
+                </svg>
+                <span>编辑</span>
+              </button>
 
             <button
               type="button"
-              class="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-all"
+              class="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all"
               :class="
                 activeTool === 'hline'
                   ? 'bg-amber-500 text-white shadow-sm'
@@ -2222,13 +3475,17 @@ onBeforeUnmount(() => {
               title="点击图表任意价位画水平支撑/阻力线（线体上方自动在右侧空隙显示价格）"
               @click="selectTool('hline')"
             >
-              <span>📏 水平线</span>
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <line x1="2" y1="8" x2="14" y2="8" stroke-dasharray="3 2" />
+                <circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none" />
+              </svg>
+              <span>水平线</span>
             </button>
 
             <!-- 划线支持线段 (两点连接自由线段，支持在右侧留白中划线) -->
             <button
               type="button"
-              class="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-all"
+              class="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all"
               :class="
                 activeTool === 'segment'
                   ? 'bg-emerald-600 text-white shadow-sm'
@@ -2237,12 +3494,37 @@ onBeforeUnmount(() => {
               title="连续点击两点画线段/趋势线（支持在右侧留白空隙中延伸绘制）"
               @click="selectTool('segment')"
             >
-              <span>📐 线段</span>
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+                <line x1="3" y1="12.5" x2="13" y2="3.5" />
+                <circle cx="3" cy="12.5" r="1.5" fill="currentColor" stroke="none" />
+                <circle cx="13" cy="3.5" r="1.5" fill="currentColor" stroke="none" />
+              </svg>
+              <span>线段</span>
+            </button>
+
+            <!-- 矩形画框（两点确定对角框选，适合手动画中枢/震荡箱体） -->
+            <button
+              type="button"
+              class="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all"
+              :class="
+                activeTool === 'rect'
+                  ? 'bg-cyan-600 text-white shadow-sm'
+                  : 'text-ui-text-2 hover:text-ui-text'
+              "
+              title="连续点击两点画矩形框（支持框选中枢区间与右侧留白延伸）"
+              @click="selectTool('rect')"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="2.5" y="3.5" width="11" height="9" rx="1" fill="currentColor" fill-opacity="0.16" />
+                <circle cx="2.5" cy="3.5" r="1.2" fill="currentColor" stroke="none" />
+                <circle cx="13.5" cy="12.5" r="1.2" fill="currentColor" stroke="none" />
+              </svg>
+              <span>矩形</span>
             </button>
 
             <button
               type="button"
-              class="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-all"
+              class="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all"
               :class="
                 activeTool === 'target'
                   ? 'bg-purple-600 text-white shadow-sm'
@@ -2251,7 +3533,12 @@ onBeforeUnmount(() => {
               title="点击图表位置打上目标位标记"
               @click="selectTool('target')"
             >
-              <span>🎯 目标位</span>
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+                <circle cx="8" cy="8" r="5.5" />
+                <circle cx="8" cy="8" r="2.2" />
+                <circle cx="8" cy="8" r="0.8" fill="currentColor" stroke="none" />
+              </svg>
+              <span>目标位</span>
             </button>
 
             <button
@@ -2265,7 +3552,11 @@ onBeforeUnmount(() => {
               title="点击添加买入多头箭头"
               @click="selectTool('arrow_up')"
             >
-              <span>⬆️ 箭头</span>
+              <svg class="h-3.5 w-3.5 shrink-0 text-emerald-400" :class="activeTool === 'arrow_up' ? '!text-white' : ''" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="8" y1="13" x2="8" y2="3" />
+                <polyline points="4.5 6.5 8 3 11.5 6.5" />
+              </svg>
+              <span>多箭头</span>
             </button>
 
             <button
@@ -2279,12 +3570,16 @@ onBeforeUnmount(() => {
               title="点击添加卖出空头箭头"
               @click="selectTool('arrow_down')"
             >
-              <span>⬇️ 箭头</span>
+              <svg class="h-3.5 w-3.5 shrink-0 text-rose-400" :class="activeTool === 'arrow_down' ? '!text-white' : ''" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="8" y1="3" x2="8" y2="13" />
+                <polyline points="4.5 9.5 8 13 11.5 9.5" />
+              </svg>
+              <span>空箭头</span>
             </button>
 
             <button
               type="button"
-              class="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-all"
+              class="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all"
               :class="
                 activeTool === 'label'
                   ? 'bg-blue-600 text-white shadow-sm'
@@ -2293,86 +3588,107 @@ onBeforeUnmount(() => {
               title="点击添加精准价格气泡"
               @click="selectTool('label')"
             >
-              <span>🏷️ 标价</span>
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+                <path d="M2.5 8.2V3.5h4.7l6 6-4.7 4.7-6-6z" />
+                <circle cx="5.2" cy="6.2" r="0.9" fill="currentColor" stroke="none" />
+              </svg>
+              <span>标价</span>
             </button>
           </div>
 
-          <!-- 撤销与清空 -->
+          <!-- 删除选中 / 撤销 / 清空 -->
           <div class="flex items-center gap-1.5">
             <button
               type="button"
-              class="rounded-md border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-xs text-ui-text-2 hover:text-ui-text disabled:opacity-40"
+              class="flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors disabled:opacity-40"
+              :class="
+                selectedDrawingId
+                  ? 'border-ui-danger/50 bg-ui-danger/15 text-ui-danger hover:bg-ui-danger hover:text-white'
+                  : 'border-ui-hairline bg-ui-surface-2 text-ui-text-2'
+              "
+              :disabled="!selectedDrawingId"
+              title="删除当前选中的图形或画线（快捷键 Delete / Backspace）"
+              @click="handleDeleteSelectedDrawing"
+            >
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="4" x2="12" y2="12" />
+                <line x1="12" y1="4" x2="4" y2="12" />
+              </svg>
+              <span>删选中</span>
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1 rounded-md border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-xs text-ui-text-2 hover:text-ui-text disabled:opacity-40"
               :disabled="userDrawings.length === 0"
               title="撤销最近一次画线"
               @click="handleUndoDrawing"
             >
-              ↩️ 撤销
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="5.5 4.5 2.5 7.5 5.5 10.5" />
+                <path d="M3 7.5h7a3.5 3.5 0 1 1 0 7H8" />
+              </svg>
+              <span>撤销</span>
             </button>
             <button
               type="button"
-              class="rounded-md border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-xs text-ui-text-2 hover:text-ui-danger disabled:opacity-40"
+              class="flex items-center gap-1 rounded-md border border-ui-hairline bg-ui-surface-2 px-2 py-1 text-xs text-ui-text-2 hover:text-ui-danger disabled:opacity-40"
               :disabled="userDrawings.length === 0"
               title="清空当前标的全部标记"
               @click="handleClearDrawings"
             >
-              🗑️ 清空
+              <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 4.5 13 4.5" />
+                <path d="M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5" />
+              </svg>
+              <span>清空</span>
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1 rounded-md border border-ui-danger/50 bg-ui-danger/15 px-2.5 py-1 text-xs font-semibold text-ui-danger hover:bg-ui-danger hover:text-white transition-colors"
+              title="退出画图，切回纯预览模式（Esc）"
+              @click="exitDrawingMode"
+            >
+              <span>退出画图</span>
             </button>
           </div>
-        </div>
-      </div>
-
-      <!-- 提示条：当处于画图模式时提示用户点击图表并实时预览颜色 -->
-      <div
-        v-if="activeTool !== 'pan'"
-        class="bg-accent/10 border border-accent/30 rounded-lg px-3 py-1.5 text-xs text-accent flex items-center justify-between"
-      >
-        <div class="flex items-center gap-2">
-          <span
-            class="inline-block h-3 w-3 rounded-full border border-white"
-            :style="{ backgroundColor: selectedColor }"
-          />
-          <span v-if="activeTool === 'segment'">
-            已激活【线段】模式：{{
-              segmentStartPoint
-                ? `已锁定起点 (¥${segmentStartPoint.price.toFixed(pricePrecision.value)})，请点击第二点完成线段（支持在右侧留白空隙中落点）`
-                : '请点击图表上任意位置选定线段【起点】'
-            }}
-          </span>
-          <span v-else>
-            已激活【{{
-              activeTool === 'hline'
-                ? '水平线 (上方带价格标签)'
-                : activeTool === 'target'
-                ? '目标位标记'
-                : activeTool === 'arrow_up'
-                ? '买入箭头'
-                : activeTool === 'arrow_down'
-                ? '卖出箭头'
-                : '价格气泡'
-            }}】模式，请在下方 K 线图上点击任意位置即可添加（支持右侧留白空隙）。
-          </span>
-        </div>
-        <div class="flex items-center gap-2">
-          <button
-            v-if="activeTool === 'segment' && segmentStartPoint"
-            type="button"
-            class="text-xs text-amber-400 hover:underline"
-            @click="segmentStartPoint = null; renderChart()"
-          >
-            重选起点
-          </button>
-          <button
-            type="button"
-            class="font-semibold underline ml-1 hover:opacity-80"
-            @click="selectTool('pan')"
-          >
-            完成并退出
-          </button>
+          </template>
         </div>
       </div>
 
       <!-- ECharts 容器 -->
-      <div class="relative min-h-[640px] w-full">
+      <div class="relative min-h-[640px] w-full" @mouseleave="hideStopLossHover">
+        <!-- 画图编辑状态悬浮提示胶囊：采用绝对定位，不推挤图表高度，杜绝切换工具引发重绘闪烁 -->
+        <div
+          v-if="isDrawingMode"
+          class="pointer-events-none absolute left-14 top-2.5 z-20 flex items-center gap-2 rounded-lg border border-accent/40 bg-slate-900/85 px-2.5 py-1 text-[11px] text-slate-100 shadow-lg backdrop-blur-md"
+        >
+          <span
+            class="inline-block h-2.5 w-2.5 rounded-full border border-white/80 shrink-0"
+            :style="{ backgroundColor: selectedColor }"
+          />
+          <span v-if="activeTool === 'pan'">
+            编辑模式：点击选中图形，可拖动平移、拉四角放大缩小、点调色板换色，按 Delete 删除
+          </span>
+          <span v-else-if="activeTool === 'segment'">
+            画线段：{{ segmentStartPoint ? `已定起点 ¥${segmentStartPoint.price.toFixed(pricePrecision.value)}，请点终点` : '请点击确定起点' }}
+          </span>
+          <span v-else-if="activeTool === 'rect'">
+            画矩形：{{ segmentStartPoint ? `已定角点 ¥${segmentStartPoint.price.toFixed(pricePrecision.value)}，请点对角点` : '请点击确定第一角点' }}
+          </span>
+          <span v-else>
+            请点击图表落点添加{{
+              activeTool === 'hline'
+                ? '水平线'
+                : activeTool === 'target'
+                ? '目标位'
+                : activeTool === 'arrow_up'
+                ? '多箭头'
+                : activeTool === 'arrow_down'
+                ? '空箭头'
+                : '标价'
+            }}
+          </span>
+        </div>
         <div
           v-if="loading"
           class="absolute inset-0 z-10 flex items-center justify-center bg-ui-surface/75 backdrop-blur-sm"
@@ -2391,6 +3707,82 @@ onBeforeUnmount(() => {
         </div>
 
         <div ref="chartEl" class="h-[640px] w-full cursor-crosshair" />
+
+        <!-- 鼠标悬停止损线浮层：展示止损价与当前价距止损还需下跌幅度 -->
+        <div
+          v-if="stopLossHover.visible && stopLossTooltipInfo && !loading && !errorMsg"
+          class="pointer-events-none absolute z-30 w-[248px] rounded-[10px] border px-3 py-2.5 text-xs text-gray-100 shadow-2xl"
+          :style="{
+            left: `${stopLossHover.left}px`,
+            top: `${stopLossHover.top}px`,
+            backgroundColor: 'rgba(15, 23, 42, 0.95)',
+            borderColor: 'rgba(239, 68, 68, 0.48)',
+            boxShadow: '0 12px 30px rgba(0, 0, 0, 0.45)',
+            backdropFilter: 'blur(8px)',
+            fontVariantNumeric: 'tabular-nums',
+          }"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-semibold text-rose-400 text-[11px]">🛡️ 防守止损线</span>
+            <span
+              class="rounded px-1.5 py-0.5 text-[10px]"
+              style="background: rgba(239, 68, 68, 0.14); color: #fca5a5;"
+            >
+              止损参考
+            </span>
+          </div>
+          <div
+            class="my-2 rounded-lg border px-2.5 py-2"
+            style="background: rgba(255, 255, 255, 0.04); border-color: rgba(239, 68, 68, 0.22);"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-baseline gap-1.5">
+                <span class="text-[11px] text-slate-400">止损价</span>
+                <span class="font-mono text-[19px] font-bold leading-tight text-rose-400">
+                  ¥{{ stopLossTooltipInfo.stopPriceText }}
+                </span>
+              </div>
+              <span
+                class="inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-bold"
+                :style="{
+                  background: stopLossTooltipInfo.broken ? 'rgba(239, 68, 68, 0.22)' : 'rgba(239, 68, 68, 0.14)',
+                  color: '#ef4444',
+                }"
+              >
+                {{ stopLossTooltipInfo.badgeText }}
+              </span>
+            </div>
+            <div
+              class="mt-1.5 flex items-center justify-between gap-2 border-t pt-1.5 text-[11.5px]"
+              style="border-top-style: dashed; border-color: rgba(148, 163, 184, 0.2);"
+            >
+              <span class="text-slate-400">{{ stopLossTooltipInfo.distanceLabel }}</span>
+              <span class="font-mono font-semibold text-rose-400">
+                {{ stopLossTooltipInfo.distanceText }}
+              </span>
+            </div>
+          </div>
+          <div
+            class="space-y-1 border-t pt-1.5 text-[11.5px]"
+            style="border-color: rgba(51, 65, 85, 0.85);"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-slate-400">当前最新价</span>
+              <span class="font-mono font-medium text-slate-100">{{ stopLossTooltipInfo.lastPriceText }}</span>
+            </div>
+            <div v-if="stopLossTooltipInfo.target1Text" class="flex items-center justify-between gap-2">
+              <span class="text-slate-400">第一目标位</span>
+              <span class="font-mono font-medium text-emerald-400">
+                {{ stopLossTooltipInfo.target1Text }}
+                <span v-if="stopLossTooltipInfo.target1PctText">({{ stopLossTooltipInfo.target1PctText }})</span>
+              </span>
+            </div>
+            <div v-if="stopLossTooltipInfo.riskRewardText" class="flex items-center justify-between gap-2">
+              <span class="text-slate-400">盈亏比评估</span>
+              <span class="font-mono font-semibold text-amber-300">{{ stopLossTooltipInfo.riskRewardText }}</span>
+            </div>
+          </div>
+        </div>
 
         <!-- K线图内右下方浮动悬浮胶囊：到最右边 -->
         <button
@@ -2448,7 +3840,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="text-[11px]">
-          提示: 点击「线段」可两点划线（支持连入右侧空隙）；K线图整体向左平移100px+，右侧宽阔空隙专供划线与展示价格，绝不遮挡最新走势；点击「到最右边」可一键对齐。
+          提示: 默认预览模式不可误改画线；点击「画图」进入编辑状态并展开工具栏，可点击任意矩形/线段/水平线/标价拖动、拉角点放大缩小、换色及按 Delete 单个删除，点击「退出画图」恢复预览。
         </div>
       </div>
     </div>
