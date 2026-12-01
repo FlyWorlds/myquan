@@ -675,6 +675,7 @@ def run_chan_stock_screen(
                 period=period,
                 quote=quote_payload,
                 intraday_count=1200,
+                retain_invalidated=False,
             )
             hit = match_chan_period_result(
                 analysis,

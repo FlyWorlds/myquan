@@ -57,8 +57,8 @@ const currentPeriod = ref<'daily' | '30m' | 'intraday'>('daily')
 // 调色盘与画图工具状态
 const DRAW_COLORS = [
   { label: '亮金', value: '#f59e0b' },
-  { label: '多头绿', value: '#10b981' },
-  { label: '空头红', value: '#ef4444' },
+  { label: '多头红', value: '#ef4444' },
+  { label: '空头绿', value: '#10b981' },
   { label: '科技蓝', value: '#38bdf8' },
   { label: '缠论紫', value: '#a855f7' },
   { label: '纯净白', value: '#e5e7eb' },
@@ -541,7 +541,7 @@ function periodLabel(p: string): string {
 }
 
 function markerSignature(marker: any): string {
-  if (!marker || !marker.type || !marker.date) return 'none'
+  if (!marker || !marker.type || !marker.date || marker.invalidated || marker.status === 'invalidated') return 'none'
   return `${marker.type}:${marker.date}`
 }
 
@@ -553,6 +553,7 @@ function notifySignalAppearance(sym: string, period: string, data: any) {
   if (!prevSig || prevSig === nextSig || nextSig === 'none') return
 
   const marker = data.latest_marker
+  if (!marker || marker.invalidated || marker.status === 'invalidated') return
   const detectedAt = formatNowHms()
   const name = data.name || currentStock.value?.name || sym
   const code = data.code || currentStock.value?.code || sym
@@ -814,6 +815,11 @@ function selectTool(tool: ToolMode) {
     isDrawingMode.value = true
   }
   activeTool.value = tool
+  if (tool === 'arrow_up') {
+    selectedColor.value = '#ef4444'
+  } else if (tool === 'arrow_down') {
+    selectedColor.value = '#10b981'
+  }
   segmentStartPoint.value = null
   if (tool !== 'pan') {
     selectedDrawingId.value = null
@@ -1074,10 +1080,6 @@ const stopLossTooltipInfo = computed(() => {
   const broken = lastPx > 0 && diff < -eps
   const touched = lastPx > 0 && Math.abs(diff) <= eps
 
-  const target1 = Number(chartData.value?.target1 || 0)
-  const target1Pct = target1 > 0 && lastPx > 0 ? ((target1 - lastPx) / lastPx) * 100 : null
-  const riskReward = Number(chartData.value?.risk_reward || 0)
-
   return {
     stopPriceText: stopPx.toFixed(digits),
     lastPriceText: lastPx > 0 ? `¥${lastPx.toFixed(digits)}` : '--',
@@ -1085,22 +1087,18 @@ const stopLossTooltipInfo = computed(() => {
       lastPx <= 0
         ? '止损参考'
         : touched
-        ? '已触及止损'
+        ? '已触及'
         : broken
-        ? `已跌破 ${Math.abs(dropPct).toFixed(2)}%`
+        ? `已破 ${Math.abs(dropPct).toFixed(2)}%`
         : `需跌 ${dropPct.toFixed(2)}%`,
-    distanceLabel: lastPx <= 0 ? '距止损幅度' : broken ? '已低于止损线' : '距止损还要下跌',
-    distanceText:
-      lastPx <= 0
-        ? '--'
-        : touched
-        ? `0.00% (¥${(0).toFixed(digits)})`
-        : `${Math.abs(dropPct).toFixed(2)}% (¥${Math.abs(diff).toFixed(digits)})`,
+    diffText:
+      lastPx <= 0 || touched
+        ? ''
+        : broken
+        ? `+¥${Math.abs(diff).toFixed(digits)}`
+        : `-¥${Math.abs(diff).toFixed(digits)}`,
     broken,
     touched,
-    target1Text: target1 > 0 ? `¥${target1.toFixed(digits)}` : null,
-    target1PctText: target1Pct != null ? `${target1Pct >= 0 ? '+' : ''}${target1Pct.toFixed(2)}%` : null,
-    riskRewardText: riskReward > 0 ? `${riskReward}:1` : null,
   }
 })
 
@@ -1146,8 +1144,8 @@ function updateStopLossHover(px: number, py: number, target?: any) {
     return
   }
 
-  const cardW = 248
-  const cardH = 166
+  const cardW = 204
+  const cardH = 92
   let left = px + 14
   if (left + cardW > hostW - 8) {
     left = Math.max(8, px - cardW - 14)
@@ -1165,7 +1163,13 @@ function updateStopLossHover(px: number, py: number, target?: any) {
 }
 
 /** Build the K-line axis tooltip HTML with latest price pinned in the top hero section. */
-function formatKlineTooltip(params: any, klines: any[], period: string, pDigits: number): string {
+function formatKlineTooltip(
+  params: any,
+  klines: any[],
+  period: string,
+  pDigits: number,
+  markers: any[] = [],
+): string {
   if (isDraggingDrawing || stopLossHover.value.visible) return ''
   if (!params || !params.length) return ''
   const first = params[0]
@@ -1216,6 +1220,30 @@ function formatKlineTooltip(params: any, klines: any[], period: string, pDigits:
     }
   })
 
+  const barMarkers = Array.isArray(markers)
+    ? markers.filter((m: any) => String(m?.date || '') === dateStr)
+    : []
+  const markerHtml = barMarkers.length
+    ? `<div style="margin-top:7px;padding-top:7px;border-top:1px dashed rgba(148,163,184,0.22);display:flex;flex-direction:column;gap:4px;">${barMarkers
+        .map((m: any) => {
+          const isInv = Boolean(m?.invalidated || m?.status === 'invalidated')
+          const isBuyM = String(m?.type || '').startsWith('buy')
+          const badgeColor = isInv ? '#94a3b8' : (isBuyM ? '#f87171' : '#34d399')
+          const tagText = isInv ? `${m.label} · 已失效` : String(m.label || '')
+          const reasonHtml = isInv && m.invalidated_reason
+            ? `<div style="font-size:10.5px;color:#fbbf24;opacity:0.9;margin-top:2px;">${m.invalidated_reason}</div>`
+            : ''
+          return `<div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:11px;">
+              <span style="color:${badgeColor};font-weight:700;">${tagText}</span>
+              <span style="color:${badgeColor};${TOOLTIP_MONO_STYLE}">¥${Number(m.price || 0).toFixed(pDigits)}</span>
+            </div>
+            ${reasonHtml}
+          </div>`
+        })
+        .join('')}</div>`
+    : ''
+
   return `<div style="min-width:214px;line-height:1.35;">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;">
       <span style="color:#38bdf8;font-size:11px;font-weight:600;${TOOLTIP_MONO_STYLE}">${dateStr}</span>
@@ -1243,6 +1271,7 @@ function formatKlineTooltip(params: any, klines: any[], period: string, pDigits:
     <div style="margin-top:7px;padding-top:7px;border-top:1px solid rgba(51,65,85,0.85);display:flex;flex-direction:column;gap:4px;font-size:11.5px;">
       ${footerRows.join('')}
     </div>
+    ${markerHtml}
   </div>`
 }
 
@@ -2447,33 +2476,62 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
     ])
   })
 
-  // 3. 自动类买卖点标记
+  // 3. 自动类买卖点标记（有效信号高亮实色；曾触发后跌破/笔延伸失效的信号半透明留痕）
   const markers = chartData.value.markers || []
   const chanMarkPoints: any[] = []
   markers.forEach((m: any) => {
     const isBuy = m.type.startsWith('buy')
+    const isInvalidated = Boolean(m.invalidated || m.status === 'invalidated')
+    const baseColor = m.color || (isBuy ? '#ef4444' : '#10b981')
+    const mutedBorder = isBuy ? '#fecaca' : '#a7f3d0'
+    const invReasonHtml = isInvalidated && m.invalidated_reason
+      ? `<div class="text-xs text-amber-300 mt-1">失效原因: ${m.invalidated_reason}</div>`
+      : ''
+    const invTimeHtml = isInvalidated && m.invalidated_at
+      ? `<div class="text-[11px] text-slate-400">失效时间: ${m.invalidated_at}</div>`
+      : ''
     chanMarkPoints.push({
-      name: m.label,
+      name: isInvalidated ? `${m.label}(失效)` : m.label,
       coord: [m.date, m.price],
       value: m.label,
       symbol: 'pin',
-      symbolSize: 34,
-      symbolRotate: isBuy ? 0 : 180,
-      itemStyle: {
-        color: m.color || (isBuy ? '#10b981' : '#ef4444'),
-        shadowBlur: 6,
-        shadowColor: m.color || (isBuy ? '#10b981' : '#ef4444'),
-      },
+      symbolSize: isInvalidated ? 32 : 34,
+      // 买点置于 K 线下方、尖尖朝上指向低点；卖点置于 K 线上方、尖尖朝下指向高点
+      symbolRotate: isBuy ? 180 : 0,
+      symbolOffset: isBuy ? [0, 3] : [0, -3],
+      z: isInvalidated ? 4 : 10,
+      itemStyle: isInvalidated
+        ? {
+            color: baseColor,
+            opacity: 0.68,
+            borderColor: mutedBorder,
+            borderWidth: 1.5,
+            borderType: 'dashed',
+            shadowBlur: 0,
+          }
+        : {
+            color: baseColor,
+            opacity: 1,
+            shadowBlur: 6,
+            shadowColor: baseColor,
+          },
+      emphasis: isInvalidated
+        ? {
+            itemStyle: { opacity: 0.95 },
+          }
+        : undefined,
       label: {
         show: true,
         formatter: m.label,
-        color: '#ffffff',
+        color: isInvalidated ? '#f8fafc' : '#ffffff',
         fontSize: 10,
         fontWeight: 'bold',
-        offset: isBuy ? [0, -3] : [0, 3],
+        textShadowColor: isInvalidated ? 'rgba(15, 23, 42, 0.85)' : 'transparent',
+        textShadowBlur: isInvalidated ? 3 : 0,
+        offset: isBuy ? [0, 3] : [0, -3],
       },
       tooltip: {
-        formatter: `<div class="font-bold text-sm">${m.label} (${m.date})</div><div class="text-xs mt-1 text-ui-text-2">${m.desc}</div><div class="text-xs text-accent">触发价格: ¥${m.price.toFixed(pricePrecision.value)}</div>`,
+        formatter: `<div class="font-bold text-sm">${m.label} (${m.date})${isInvalidated ? ' <span style="font-size:11px;color:#fbbf24;">· 已失效</span>' : ''}</div><div class="text-xs mt-1 text-ui-text-2">${m.desc || ''}</div><div class="text-xs text-accent">触发价格: ¥${Number(m.price || 0).toFixed(pricePrecision.value)}</div>${invReasonHtml}${invTimeHtml}`,
       },
     })
   })
@@ -2483,13 +2541,13 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (chartData.value.target1) {
     levelMarkLines.push({
       yAxis: chartData.value.target1,
-      lineStyle: { color: '#10b981', type: 'dashed', width: 0.8 },
+      lineStyle: { color: '#ef4444', type: 'dashed', width: 0.8 },
       label: {
         show: true,
         formatter: `🎯 目标1 ¥${chartData.value.target1.toFixed(pricePrecision.value)}`,
         position: 'insideEndTop',
         distance: 4,
-        color: '#10b981',
+        color: '#ef4444',
         fontSize: 11,
         fontWeight: 'bold',
       },
@@ -2498,13 +2556,13 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (chartData.value.target2) {
     levelMarkLines.push({
       yAxis: chartData.value.target2,
-      lineStyle: { color: '#059669', type: 'dotted', width: 0.8 },
+      lineStyle: { color: '#dc2626', type: 'dotted', width: 0.8 },
       label: {
         show: true,
         formatter: `🚀 目标2 ¥${chartData.value.target2.toFixed(pricePrecision.value)}`,
         position: 'insideEndTop',
         distance: 6,
-        color: '#059669',
+        color: '#dc2626',
         fontSize: 11,
         fontWeight: 'bold',
         backgroundColor: 'rgba(17, 24, 39, 0.75)',
@@ -2516,13 +2574,13 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
   if (chartData.value.stop_loss) {
     levelMarkLines.push({
       yAxis: chartData.value.stop_loss,
-      lineStyle: { color: '#ef4444', type: 'dashed', width: 0.8 },
+      lineStyle: { color: '#22c55e', type: 'dashed', width: 0.8 },
       label: {
         show: true,
         formatter: `🛡️ 止损 ¥${chartData.value.stop_loss.toFixed(pricePrecision.value)}`,
         position: 'insideEndBottom',
         distance: 6,
-        color: '#ef4444',
+        color: '#22c55e',
         fontSize: 11,
         fontWeight: 'bold',
         backgroundColor: 'rgba(17, 24, 39, 0.75)',
@@ -2583,7 +2641,13 @@ function renderChart(opts: { preserveZoom?: boolean } = {}) {
         'border-radius: 10px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45); backdrop-filter: blur(8px);',
       textStyle: { color: '#f3f4f6', fontSize: 12 },
       formatter: (params: any) =>
-        formatKlineTooltip(params, chartData.value?.kline || [], currentPeriod.value, pricePrecision.value),
+        formatKlineTooltip(
+          params,
+          chartData.value?.kline || [],
+          currentPeriod.value,
+          pricePrecision.value,
+          chartData.value?.markers || [],
+        ),
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: [
@@ -2947,14 +3011,14 @@ onBeforeUnmount(() => {
             <span
               v-if="stk.last_price"
               class="font-mono text-[11px]"
-              :class="(stk.change_pct ?? 0) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+              :class="(stk.change_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
             >
               ¥{{ stk.last_price }}
             </span>
             <span
               v-if="stk.change_pct != null"
               class="font-mono text-[10px]"
-              :class="(stk.change_pct ?? 0) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+              :class="(stk.change_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
             >
               {{ (stk.change_pct ?? 0) >= 0 ? '+' : '' }}{{ stk.change_pct }}%
             </span>
@@ -3189,8 +3253,8 @@ onBeforeUnmount(() => {
               :class="
                 pushSignalTypes.includes(sig.key)
                   ? sig.side === 'buy'
-                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 font-medium'
-                    : 'border-rose-500/50 bg-rose-500/15 text-rose-300 font-medium'
+                    ? 'border-red-500/50 bg-red-500/15 text-red-300 font-medium'
+                    : 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300 font-medium'
                   : 'border-ui-hairline bg-ui-surface text-ui-text-3 hover:text-ui-text'
               "
             >
@@ -3206,14 +3270,14 @@ onBeforeUnmount(() => {
             <span class="mx-0.5 text-ui-hairline">|</span>
             <button
               type="button"
-              class="rounded px-1.5 py-0.5 text-[10px] text-ui-text-3 hover:text-emerald-300 hover:bg-emerald-500/10 transition-colors"
+              class="rounded px-1.5 py-0.5 text-[10px] text-ui-text-3 hover:text-red-300 hover:bg-red-500/10 transition-colors"
               @click="selectSignalPreset('buy')"
             >
               只看买点
             </button>
             <button
               type="button"
-              class="rounded px-1.5 py-0.5 text-[10px] text-ui-text-3 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
+              class="rounded px-1.5 py-0.5 text-[10px] text-ui-text-3 hover:text-emerald-300 hover:bg-emerald-500/10 transition-colors"
               @click="selectSignalPreset('sell')"
             >
               只看卖点
@@ -3234,12 +3298,20 @@ onBeforeUnmount(() => {
     <!-- 新信号触发提示横幅 -->
     <div
       v-if="signalAlert"
-      class="rounded-xl border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2.5 text-xs text-emerald-200 flex items-center justify-between gap-3"
+      class="rounded-xl border px-3.5 py-2.5 text-xs flex items-center justify-between gap-3"
+      :class="
+        signalAlert.label?.includes('卖')
+          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+          : 'border-red-500/50 bg-red-500/15 text-red-200'
+      "
     >
       <div class="flex items-center gap-2">
-        <span class="inline-flex h-2 w-2 rounded-full bg-emerald-400 animate-ping" />
+        <span
+          class="inline-flex h-2 w-2 rounded-full animate-ping"
+          :class="signalAlert.label?.includes('卖') ? 'bg-emerald-400' : 'bg-red-400'"
+        />
         <span>
-          <strong class="text-emerald-300">新信号出现 [{{ signalAlert.detectedAt }}]:</strong>
+          <strong :class="signalAlert.label?.includes('卖') ? 'text-emerald-300' : 'text-red-300'">新信号出现 [{{ signalAlert.detectedAt }}]:</strong>
           {{ signalAlert.name }} ({{ signalAlert.code }}) {{ signalAlert.period }}出现
           <strong class="text-white">【{{ signalAlert.label }}】</strong>({{ signalAlert.date }})
           <span v-if="signalAlert.desc"> — {{ signalAlert.desc }}</span>
@@ -3247,7 +3319,8 @@ onBeforeUnmount(() => {
       </div>
       <button
         type="button"
-        class="text-xs text-emerald-300 hover:text-white shrink-0"
+        class="text-xs hover:text-white shrink-0"
+        :class="signalAlert.label?.includes('卖') ? 'text-emerald-300' : 'text-red-300'"
         @click="signalAlert = null"
       >
         知道了
@@ -3265,7 +3338,7 @@ onBeforeUnmount(() => {
           <span class="text-xl font-bold font-mono">¥{{ fmtPrice(chartData.last_price, currentStock.code, currentStock.name) }}</span>
           <span
             class="text-xs font-mono font-semibold"
-            :class="(chartData.change_pct ?? 0) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+            :class="(chartData.change_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
           >
             {{ (chartData.change_pct ?? 0) >= 0 ? '+' : '' }}{{ chartData.change_pct }}%
           </span>
@@ -3275,7 +3348,7 @@ onBeforeUnmount(() => {
       <div class="card p-3 rounded-xl border border-ui-hairline bg-ui-surface">
         <p class="text-[11px] text-ui-text-3">🎯 第一目标位 (Target 1)</p>
         <div class="mt-1 flex items-baseline gap-1.5">
-          <span class="text-xl font-bold font-mono text-emerald-400">¥{{ fmtPrice(chartData.target1, currentStock.code, currentStock.name) }}</span>
+          <span class="text-xl font-bold font-mono text-up">¥{{ fmtPrice(chartData.target1, currentStock.code, currentStock.name) }}</span>
           <span class="text-[10px] text-ui-text-3 font-mono">
             (+{{ (((chartData.target1 - chartData.last_price) / chartData.last_price) * 100).toFixed(1) }}%)
           </span>
@@ -3285,7 +3358,7 @@ onBeforeUnmount(() => {
       <div class="card p-3 rounded-xl border border-ui-hairline bg-ui-surface">
         <p class="text-[11px] text-ui-text-3">🚀 第二目标位 (Target 2)</p>
         <div class="mt-1 flex items-baseline gap-1.5">
-          <span class="text-xl font-bold font-mono text-emerald-500">¥{{ fmtPrice(chartData.target2, currentStock.code, currentStock.name) }}</span>
+          <span class="text-xl font-bold font-mono text-up">¥{{ fmtPrice(chartData.target2, currentStock.code, currentStock.name) }}</span>
           <span class="text-[10px] text-ui-text-3 font-mono">
             (+{{ (((chartData.target2 - chartData.last_price) / chartData.last_price) * 100).toFixed(1) }}%)
           </span>
@@ -3295,7 +3368,7 @@ onBeforeUnmount(() => {
       <div class="card p-3 rounded-xl border border-ui-hairline bg-ui-surface">
         <p class="text-[11px] text-ui-text-3">🛡️ 缠论防守止损位</p>
         <div class="mt-1 flex items-baseline gap-1.5">
-          <span class="text-xl font-bold font-mono text-rose-400">¥{{ fmtPrice(chartData.stop_loss, currentStock.code, currentStock.name) }}</span>
+          <span class="text-xl font-bold font-mono text-down">¥{{ fmtPrice(chartData.stop_loss, currentStock.code, currentStock.name) }}</span>
           <span class="text-[10px] text-ui-text-3 font-mono">
             ({{ (((chartData.stop_loss - chartData.last_price) / chartData.last_price) * 100).toFixed(1) }}%)
           </span>
@@ -3546,13 +3619,13 @@ onBeforeUnmount(() => {
               class="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-all"
               :class="
                 activeTool === 'arrow_up'
-                  ? 'bg-emerald-600 text-white shadow-sm'
+                  ? 'bg-red-600 text-white shadow-sm'
                   : 'text-ui-text-2 hover:text-ui-text'
               "
               title="点击添加买入多头箭头"
               @click="selectTool('arrow_up')"
             >
-              <svg class="h-3.5 w-3.5 shrink-0 text-emerald-400" :class="activeTool === 'arrow_up' ? '!text-white' : ''" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <svg class="h-3.5 w-3.5 shrink-0 text-red-400" :class="activeTool === 'arrow_up' ? '!text-white' : ''" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="8" y1="13" x2="8" y2="3" />
                 <polyline points="4.5 6.5 8 3 11.5 6.5" />
               </svg>
@@ -3564,13 +3637,13 @@ onBeforeUnmount(() => {
               class="flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-all"
               :class="
                 activeTool === 'arrow_down'
-                  ? 'bg-rose-600 text-white shadow-sm'
+                  ? 'bg-emerald-600 text-white shadow-sm'
                   : 'text-ui-text-2 hover:text-ui-text'
               "
               title="点击添加卖出空头箭头"
               @click="selectTool('arrow_down')"
             >
-              <svg class="h-3.5 w-3.5 shrink-0 text-rose-400" :class="activeTool === 'arrow_down' ? '!text-white' : ''" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <svg class="h-3.5 w-3.5 shrink-0 text-emerald-400" :class="activeTool === 'arrow_down' ? '!text-white' : ''" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="8" y1="3" x2="8" y2="13" />
                 <polyline points="4.5 9.5 8 13 11.5 9.5" />
               </svg>
@@ -3711,76 +3784,43 @@ onBeforeUnmount(() => {
         <!-- 鼠标悬停止损线浮层：展示止损价与当前价距止损还需下跌幅度 -->
         <div
           v-if="stopLossHover.visible && stopLossTooltipInfo && !loading && !errorMsg"
-          class="pointer-events-none absolute z-30 w-[248px] rounded-[10px] border px-3 py-2.5 text-xs text-gray-100 shadow-2xl"
+          class="pointer-events-none absolute z-30 w-[204px] rounded-[10px] border px-3 py-2 text-xs text-gray-100 shadow-2xl"
           :style="{
             left: `${stopLossHover.left}px`,
             top: `${stopLossHover.top}px`,
             backgroundColor: 'rgba(15, 23, 42, 0.95)',
-            borderColor: 'rgba(239, 68, 68, 0.48)',
-            boxShadow: '0 12px 30px rgba(0, 0, 0, 0.45)',
+            borderColor: 'rgba(34, 197, 94, 0.5)',
+            boxShadow: '0 10px 26px rgba(0, 0, 0, 0.45)',
             backdropFilter: 'blur(8px)',
             fontVariantNumeric: 'tabular-nums',
           }"
         >
           <div class="flex items-center justify-between gap-2">
-            <span class="font-semibold text-rose-400 text-[11px]">🛡️ 防守止损线</span>
+            <span class="font-semibold text-down text-[11px]">🛡️ 止损</span>
             <span
-              class="rounded px-1.5 py-0.5 text-[10px]"
-              style="background: rgba(239, 68, 68, 0.14); color: #fca5a5;"
+              class="inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-bold"
+              :style="{
+                background: stopLossTooltipInfo.broken ? 'rgba(34, 197, 94, 0.24)' : 'rgba(34, 197, 94, 0.14)',
+                color: '#22c55e',
+              }"
             >
-              止损参考
+              {{ stopLossTooltipInfo.badgeText }}
+            </span>
+          </div>
+          <div class="mt-1.5 flex items-baseline justify-between gap-2">
+            <span class="font-mono text-lg font-bold leading-tight text-down">
+              ¥{{ stopLossTooltipInfo.stopPriceText }}
+            </span>
+            <span v-if="stopLossTooltipInfo.diffText" class="font-mono text-[11px] font-semibold text-down">
+              {{ stopLossTooltipInfo.diffText }}
             </span>
           </div>
           <div
-            class="my-2 rounded-lg border px-2.5 py-2"
-            style="background: rgba(255, 255, 255, 0.04); border-color: rgba(239, 68, 68, 0.22);"
+            class="mt-1.5 flex items-center justify-between gap-2 border-t pt-1 text-[11px]"
+            style="border-color: rgba(51, 65, 85, 0.8);"
           >
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-baseline gap-1.5">
-                <span class="text-[11px] text-slate-400">止损价</span>
-                <span class="font-mono text-[19px] font-bold leading-tight text-rose-400">
-                  ¥{{ stopLossTooltipInfo.stopPriceText }}
-                </span>
-              </div>
-              <span
-                class="inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[11px] font-bold"
-                :style="{
-                  background: stopLossTooltipInfo.broken ? 'rgba(239, 68, 68, 0.22)' : 'rgba(239, 68, 68, 0.14)',
-                  color: '#ef4444',
-                }"
-              >
-                {{ stopLossTooltipInfo.badgeText }}
-              </span>
-            </div>
-            <div
-              class="mt-1.5 flex items-center justify-between gap-2 border-t pt-1.5 text-[11.5px]"
-              style="border-top-style: dashed; border-color: rgba(148, 163, 184, 0.2);"
-            >
-              <span class="text-slate-400">{{ stopLossTooltipInfo.distanceLabel }}</span>
-              <span class="font-mono font-semibold text-rose-400">
-                {{ stopLossTooltipInfo.distanceText }}
-              </span>
-            </div>
-          </div>
-          <div
-            class="space-y-1 border-t pt-1.5 text-[11.5px]"
-            style="border-color: rgba(51, 65, 85, 0.85);"
-          >
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-400">当前最新价</span>
-              <span class="font-mono font-medium text-slate-100">{{ stopLossTooltipInfo.lastPriceText }}</span>
-            </div>
-            <div v-if="stopLossTooltipInfo.target1Text" class="flex items-center justify-between gap-2">
-              <span class="text-slate-400">第一目标位</span>
-              <span class="font-mono font-medium text-emerald-400">
-                {{ stopLossTooltipInfo.target1Text }}
-                <span v-if="stopLossTooltipInfo.target1PctText">({{ stopLossTooltipInfo.target1PctText }})</span>
-              </span>
-            </div>
-            <div v-if="stopLossTooltipInfo.riskRewardText" class="flex items-center justify-between gap-2">
-              <span class="text-slate-400">盈亏比评估</span>
-              <span class="font-mono font-semibold text-amber-300">{{ stopLossTooltipInfo.riskRewardText }}</span>
-            </div>
+            <span class="text-slate-400">现价</span>
+            <span class="font-mono font-medium text-slate-100">{{ stopLossTooltipInfo.lastPriceText }}</span>
           </div>
         </div>
 
@@ -3823,19 +3863,23 @@ onBeforeUnmount(() => {
             <span>历史中枢</span>
           </div>
           <div class="flex items-center gap-1.5">
-            <span class="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />
+            <span class="inline-block h-2.5 w-2.5 rounded-full bg-red-500" />
             <span>1买/2买/3买</span>
           </div>
           <div class="flex items-center gap-1.5">
-            <span class="inline-block h-2.5 w-2.5 rounded-full bg-rose-500" />
+            <span class="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500" />
             <span>1卖/2卖/3卖</span>
           </div>
-          <div class="flex items-center gap-1.5">
-            <span class="inline-block h-2 w-4 border-b-2 border-dashed border-[#10b981]" />
-            <span>目标位</span>
+          <div class="flex items-center gap-1.5" title="盘中曾触发但后续因跌破信号位或笔延伸结构重构而失效的历史留痕">
+            <span class="inline-block h-2.5 w-2.5 rounded-full bg-red-500/70 border border-dashed border-red-200" />
+            <span>失效信号(半透明留痕)</span>
           </div>
           <div class="flex items-center gap-1.5">
             <span class="inline-block h-2 w-4 border-b-2 border-dashed border-[#ef4444]" />
+            <span>目标位</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="inline-block h-2 w-4 border-b-2 border-dashed border-[#22c55e]" />
             <span>防守止损位</span>
           </div>
         </div>

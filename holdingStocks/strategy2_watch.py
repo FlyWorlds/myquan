@@ -13,8 +13,10 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import math
+import os
 import threading
 import time
 import urllib.parse
@@ -1280,13 +1282,7 @@ def _extract_czsc_structural_markers(
     fmt: str,
     digits: int,
 ) -> list[dict[str, Any]]:
-    """严格基于 czsc 的分型 (FX)、笔 (BI)、中枢 (ZS) 与背驰 (MACD/DIF/笔力度) 生成 1/2/3 类买卖点标记。
-
-    所有信号必须锚定在 cz.bi_list 已确立分型封口的笔端点 bi.fx_b 上；
-    - 1买/1卖：优先验证 a+A+b 中枢进出段背驰，其次同向相邻笔背驰（绿/红柱面积、DIF 极值、BI.power_price）；
-    - 2买/2卖：三笔回踩/反抽不破前低/不过前高（按波幅比例适配 ETF 多周期）；
-    - 3买/3卖：离开 czsc.ZS 中枢后首次回踩底分型守住 ZG / 反抽顶分型未触 ZD。
-    """
+    """严格基于 czsc 的分型 (FX)、笔 (BI)、中枢 (ZS) 与背驰 (MACD/DIF/笔力度) 生成 1/2/3 类买卖点标记。"""
     if len(bis) < 3 or df is None or df.empty:
         return []
 
@@ -1329,7 +1325,6 @@ def _extract_czsc_structural_markers(
         target_dir = Direction.Down if is_down else Direction.Up
         cands: list[tuple[Any, str]] = []
         seen_ids: set[int] = set()
-        # 优先加入最近中枢的进入笔（构成标准 a+A+b 中枢背驰对比）
         for z in reversed(zs_boxes):
             end_idx = int(z.get("_end_idx", -1))
             start_idx = int(z.get("_start_idx", 0))
@@ -1362,7 +1357,6 @@ def _extract_czsc_structural_markers(
             curr_low = float(curr_bi.low)
             fx_px = round(float(getattr(fx_b, "fx", curr_low)), digits)
 
-            # 3买：中枢结束后向上离开，首次回踩笔底分型不破 ZG
             matched_buy3 = False
             for zs_idx in range(len(zs_boxes) - 1, -1, -1):
                 z = zs_boxes[zs_idx]
@@ -1376,7 +1370,7 @@ def _extract_czsc_structural_markers(
                         "price": fx_px,
                         "type": "buy3",
                         "label": "3买",
-                        "color": "#34d399",
+                        "color": "#f87171",
                         "position": "bottom",
                         "desc": f"3买(底分型+笔离开中枢回踩): 低点{curr_low:.{digits}f}守住ZG({z['zg']:.{digits}f})",
                     })
@@ -1385,7 +1379,6 @@ def _extract_czsc_structural_markers(
             if matched_buy3:
                 continue
 
-            # 2买：下-上-下三笔结构，回调底分型高于前低且回撤达前笔波幅 >= 10%
             if prev2_bi.direction == Direction.Down and prev_bi.direction == Direction.Up:
                 swing = float(prev_bi.high) - float(prev2_bi.low)
                 if swing > 0 and curr_low > float(prev2_bi.low) and (float(prev_bi.high) - curr_low) >= swing * 0.10:
@@ -1394,13 +1387,12 @@ def _extract_czsc_structural_markers(
                         "price": fx_px,
                         "type": "buy2",
                         "label": "2买",
-                        "color": "#059669",
+                        "color": "#dc2626",
                         "position": "bottom",
                         "desc": f"2买(底分型+三笔结构): 低点{curr_low:.{digits}f}未破前低{float(prev2_bi.low):.{digits}f}",
                     })
                     continue
 
-            # 1买：底分型 + 中枢/同向笔底背驰
             for ref_bi, div_scope in _div_candidates(i, True):
                 if curr_low <= float(ref_bi.low) * 1.001:
                     is_div, div_note = _check_divergence(curr_bi, ref_bi, True)
@@ -1410,7 +1402,7 @@ def _extract_czsc_structural_markers(
                             "price": fx_px,
                             "type": "buy1",
                             "label": "1买",
-                            "color": "#10b981",
+                            "color": "#ef4444",
                             "position": "bottom",
                             "desc": f"1买(底分型+{div_scope}): 低点{curr_low:.{digits}f}，{div_note}",
                         })
@@ -1420,7 +1412,6 @@ def _extract_czsc_structural_markers(
             curr_high = float(curr_bi.high)
             fx_px = round(float(getattr(fx_b, "fx", curr_high)), digits)
 
-            # 3卖：中枢结束后向下离开，首次反抽笔顶分型不过 ZD
             matched_sell3 = False
             for zs_idx in range(len(zs_boxes) - 1, -1, -1):
                 z = zs_boxes[zs_idx]
@@ -1434,7 +1425,7 @@ def _extract_czsc_structural_markers(
                         "price": fx_px,
                         "type": "sell3",
                         "label": "3卖",
-                        "color": "#f87171",
+                        "color": "#34d399",
                         "position": "top",
                         "desc": f"3卖(顶分型+笔离开中枢反抽): 高点{curr_high:.{digits}f}未触ZD({z['zd']:.{digits}f})",
                     })
@@ -1443,7 +1434,6 @@ def _extract_czsc_structural_markers(
             if matched_sell3:
                 continue
 
-            # 2卖：上-下-上三笔结构，反抽顶分型低于前高且反弹达前笔波幅 >= 10%
             if prev2_bi.direction == Direction.Up and prev_bi.direction == Direction.Down:
                 swing = float(prev2_bi.high) - float(prev_bi.low)
                 if swing > 0 and curr_high < float(prev2_bi.high) and (curr_high - float(prev_bi.low)) >= swing * 0.10:
@@ -1452,13 +1442,12 @@ def _extract_czsc_structural_markers(
                         "price": fx_px,
                         "type": "sell2",
                         "label": "2卖",
-                        "color": "#dc2626",
+                        "color": "#059669",
                         "position": "top",
                         "desc": f"2卖(顶分型+三笔结构): 高点{curr_high:.{digits}f}不过前高{float(prev2_bi.high):.{digits}f}",
                     })
                     continue
 
-            # 1卖：顶分型 + 中枢/同向笔顶背驰
             for ref_bi, div_scope in _div_candidates(i, False):
                 if curr_high >= float(ref_bi.high) * 0.999:
                     is_div, div_note = _check_divergence(curr_bi, ref_bi, False)
@@ -1468,7 +1457,7 @@ def _extract_czsc_structural_markers(
                             "price": fx_px,
                             "type": "sell1",
                             "label": "1卖",
-                            "color": "#ef4444",
+                            "color": "#10b981",
                             "position": "top",
                             "desc": f"1卖(顶分型+{div_scope}): 高点{curr_high:.{digits}f}，{div_note}",
                         })
@@ -1477,12 +1466,334 @@ def _extract_czsc_structural_markers(
     return markers
 
 
+_SIGNAL_HISTORY_DOC_KEY = "chan_signal_history"
+_SIGNAL_HISTORY_FILE = ROOT / "chan_signal_history.json"
+_SIGNAL_HISTORY_LOCK = threading.RLock()
+_SIGNAL_HISTORY_CACHE: dict[str, Any] | None = None
+_MAX_SIGNAL_HISTORY_BUCKETS = 200
+_MAX_SIGNALS_PER_BUCKET = 80
+
+
+def _signal_history_db_enabled() -> bool:
+    return os.environ.get("HOLDINGS_STORAGE", "database") == "database"
+
+
+def _load_signal_history() -> dict[str, Any]:
+    global _SIGNAL_HISTORY_CACHE
+    with _SIGNAL_HISTORY_LOCK:
+        if _SIGNAL_HISTORY_CACHE is not None:
+            return _SIGNAL_HISTORY_CACHE
+        payload: Any = None
+        if _signal_history_db_enabled():
+            try:
+                from runtime_documents import read_document
+
+                rev, doc = read_document(_SIGNAL_HISTORY_DOC_KEY)
+                if rev > 0 and isinstance(doc, dict):
+                    payload = doc
+            except Exception:
+                payload = None
+        if payload is None and _SIGNAL_HISTORY_FILE.exists():
+            try:
+                raw = json.loads(_SIGNAL_HISTORY_FILE.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    payload = raw
+            except Exception:
+                payload = None
+        buckets = payload.get("buckets") if isinstance(payload, dict) else None
+        _SIGNAL_HISTORY_CACHE = {
+            "buckets": dict(buckets) if isinstance(buckets, dict) else {}
+        }
+        return _SIGNAL_HISTORY_CACHE
+
+
+def _persist_signal_history(snapshot: dict[str, Any]) -> None:
+    if _signal_history_db_enabled():
+        try:
+            from runtime_documents import write_merging
+
+            write_merging(_SIGNAL_HISTORY_DOC_KEY, snapshot)
+            return
+        except Exception:
+            pass
+    try:
+        _SIGNAL_HISTORY_FILE.write_text(
+            json.dumps(snapshot, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def _build_raw_bars(df: pd.DataFrame, symbol: str, freq: Freq) -> list[RawBar]:
+    bars: list[RawBar] = []
+    for r in df.itertuples():
+        dt = pd.to_datetime(r.date)
+        if dt.tzinfo is not None:
+            dt = dt.tz_localize(None)
+        bars.append(RawBar(
+            symbol=symbol,
+            dt=dt,
+            freq=freq,
+            open=float(r.open),
+            close=float(r.close),
+            high=float(r.high),
+            low=float(r.low),
+            vol=float(r.vol),
+            amount=float(getattr(r, "amount", 0.0) or 0.0),
+        ))
+    return bars
+
+
+_RECENT_BACKFILL_BARS: dict[str, int] = {
+    "daily": 70,
+    "30m": 96,
+    "intraday": 96,
+}
+
+
+def _collect_recent_observed_markers(
+    df: pd.DataFrame,
+    *,
+    symbol: str,
+    freq: Freq,
+    fmt: str,
+    digits: int,
+    bar_dates: list[str],
+    start_idx: int,
+) -> list[dict[str, Any]]:
+    """渐进扫描近期 K 线（日线/30分钟/5分钟），补齐曾出现但因后续延伸重构而消失的买卖点。"""
+    if not callable(getattr(CZSC, "update", None)) or start_idx < 15:
+        return []
+    bars_for_replay = _build_raw_bars(df, symbol, freq)
+    if len(bars_for_replay) <= start_idx:
+        return []
+    start_date = bar_dates[start_idx]
+    cz_prog = CZSC(bars_for_replay[:start_idx], max_bi_num=200)
+    discovered: dict[str, dict[str, Any]] = {}
+    prev_tail: Any = None
+    for idx in range(start_idx, len(bars_for_replay)):
+        cz_prog.update(bars_for_replay[idx])
+        bis_p = cz_prog.bi_list
+        if len(bis_p) < 3:
+            continue
+        last_bi = bis_p[-1]
+        tail_key = (
+            getattr(last_bi, "direction", None),
+            last_bi.fx_b.dt,
+            round(float(getattr(last_bi.fx_b, "fx", last_bi.low)), digits + 1),
+        )
+        if tail_key == prev_tail:
+            continue
+        prev_tail = tail_key
+        zs_p = _extract_czsc_zs_boxes(bis_p, fmt, digits)
+        mk_p = _extract_czsc_structural_markers(bis_p, zs_p, df.iloc[: idx + 1], fmt, digits)
+        for m in mk_p:
+            if str(m.get("date") or "") >= start_date:
+                k = f"{m['type']}|{m['date']}"
+                discovered[k] = dict(m)
+    return list(discovered.values())
+
+
+def _signal_invalidation_reason(
+    marker: dict[str, Any],
+    *,
+    df: pd.DataFrame,
+    bar_dates: list[str],
+    digits: int,
+) -> str:
+    m_date = str(marker.get("date") or "")
+    m_type = str(marker.get("type") or "")
+    try:
+        m_price = float(marker.get("price") or 0.0)
+    except (TypeError, ValueError):
+        m_price = 0.0
+    sub_mask = [d > m_date for d in bar_dates]
+    after_df = df.loc[sub_mask] if any(sub_mask) else df.iloc[0:0]
+    if m_type.startswith("buy") and m_price > 0 and not after_df.empty:
+        sub_low = float(after_df["low"].min())
+        if sub_low < m_price - 1e-6:
+            return f"后续跌破信号位 ¥{m_price:.{digits}f}（最低 ¥{sub_low:.{digits}f}），向下笔延伸或破低导致原结构失效"
+    if m_type.startswith("sell") and m_price > 0 and not after_df.empty:
+        sub_high = float(after_df["high"].max())
+        if sub_high > m_price + 1e-6:
+            return f"后续突破信号位 ¥{m_price:.{digits}f}（最高 ¥{sub_high:.{digits}f}），向上笔延伸或新高导致原结构失效"
+    return "后续K线演化使原有笔/中枢分型重构，原买卖点结构失效"
+
+
+def _sig_snapshot_fingerprint(bucket: dict[str, Any]) -> tuple[Any, ...]:
+    signals = bucket.get("signals") or {}
+    return tuple(
+        (
+            k,
+            v.get("status"),
+            v.get("price"),
+            v.get("desc"),
+            v.get("invalidated_reason"),
+        )
+        for k, v in sorted(signals.items())
+    )
+
+
+def _reconcile_chan_signal_history(
+    *,
+    symbol: str,
+    period: str,
+    df: pd.DataFrame,
+    freq: Freq,
+    fmt: str,
+    digits: int,
+    active_markers: list[dict[str, Any]],
+    now_str: str | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """保留曾触发但后续因跌破/笔延伸失效的买卖点（标记 invalidated=True，用于半透明展示）。"""
+    clean_active = [{**dict(m), "status": "active", "invalidated": False} for m in active_markers]
+    if df is None or df.empty:
+        return clean_active, clean_active
+
+    dt_series = pd.to_datetime(df["date"])
+    bar_dates = [d.strftime(fmt) for d in dt_series]
+    valid_dates = set(bar_dates)
+    min_date = min(bar_dates)
+    latest_bar_dt = bar_dates[-1]
+    clock_now = now_str or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    bucket_key = f"{symbol}|{period}"
+
+    history = _load_signal_history()
+    snapshot_to_persist: dict[str, Any] | None = None
+
+    with _SIGNAL_HISTORY_LOCK:
+        buckets = history.setdefault("buckets", {})
+        bucket = buckets.setdefault(
+            bucket_key,
+            {"updated_at": clock_now, "backfilled_bar": "", "signals": {}},
+        )
+        before_fp = _sig_snapshot_fingerprint(bucket)
+        prev_backfilled_bar = str(bucket.get("backfilled_bar") or "")
+        signals = bucket.setdefault("signals", {})
+
+        # 对日线、30分钟、5分钟统一做近期窗口一次补扫（仅在首次加载或错过 >=2 根 K 线时执行）
+        lookback = int(_RECENT_BACKFILL_BARS.get(period, 70))
+        should_backfill = False
+        first_missed_idx = max(15, len(bar_dates) - lookback)
+        if not prev_backfilled_bar:
+            should_backfill = True
+        elif prev_backfilled_bar < latest_bar_dt:
+            missed_indices = [i for i, d in enumerate(bar_dates) if prev_backfilled_bar < d <= latest_bar_dt]
+            if len(missed_indices) >= 2:
+                should_backfill = True
+                first_missed_idx = max(15, min(missed_indices[0] - 1, len(bar_dates) - lookback))
+
+        if should_backfill and len(bar_dates) > 15:
+            start_idx = max(15, min(first_missed_idx, len(bar_dates) - 2))
+            try:
+                observed_recent = _collect_recent_observed_markers(
+                    df,
+                    symbol=symbol,
+                    freq=freq,
+                    fmt=fmt,
+                    digits=digits,
+                    bar_dates=bar_dates,
+                    start_idx=start_idx,
+                )
+                for m in observed_recent:
+                    ek = f"{m['type']}|{m['date']}"
+                    if ek not in signals:
+                        signals[ek] = {
+                            "type": m["type"],
+                            "label": m["label"],
+                            "date": m["date"],
+                            "price": m["price"],
+                            "color": m.get("color"),
+                            "position": m.get("position"),
+                            "desc": m.get("desc") or "",
+                            "status": "active",
+                            "invalidated": False,
+                            "first_seen_at": clock_now,
+                            "last_active_at": clock_now,
+                        }
+            except Exception:
+                pass
+        bucket["backfilled_bar"] = latest_bar_dt
+
+        # 清掉已滑出当前 K 线窗口之外的旧记录
+        for k in list(signals.keys()):
+            rec_date = str((signals.get(k) or {}).get("date") or "")
+            if not rec_date or rec_date < min_date or rec_date not in valid_dates:
+                signals.pop(k, None)
+
+        active_by_key = {f"{m['type']}|{m['date']}": m for m in clean_active}
+        for ek, m in active_by_key.items():
+            prev_rec = signals.get(ek) if isinstance(signals.get(ek), dict) else {}
+            signals[ek] = {
+                "type": m["type"],
+                "label": m["label"],
+                "date": m["date"],
+                "price": m["price"],
+                "color": m.get("color"),
+                "position": m.get("position"),
+                "desc": m.get("desc") or "",
+                "status": "active",
+                "invalidated": False,
+                "first_seen_at": prev_rec.get("first_seen_at") or clock_now,
+                "last_active_at": clock_now,
+                "invalidated_at": None,
+                "invalidated_reason": None,
+            }
+
+        invalidated_markers: list[dict[str, Any]] = []
+        for ek, rec in list(signals.items()):
+            if ek in active_by_key or not isinstance(rec, dict):
+                continue
+            if not rec.get("invalidated"):
+                rec["status"] = "invalidated"
+                rec["invalidated"] = True
+                rec["invalidated_at"] = clock_now
+                rec["invalidated_reason"] = _signal_invalidation_reason(
+                    rec, df=df, bar_dates=bar_dates, digits=digits
+                )
+            invalidated_markers.append(dict(rec))
+
+        if len(signals) > _MAX_SIGNALS_PER_BUCKET:
+            keep_keys = {
+                k
+                for k, _ in sorted(
+                    signals.items(),
+                    key=lambda kv: (str(kv[1].get("date") or ""), 0 if kv[1].get("invalidated") else 1, kv[0]),
+                )[-_MAX_SIGNALS_PER_BUCKET:]
+            }
+            for k in list(signals.keys()):
+                if k not in keep_keys:
+                    signals.pop(k, None)
+
+        if _sig_snapshot_fingerprint(bucket) != before_fp:
+            bucket["updated_at"] = clock_now
+            if len(buckets) > _MAX_SIGNAL_HISTORY_BUCKETS:
+                oldest = sorted(
+                    buckets.keys(),
+                    key=lambda bk: str((buckets.get(bk) or {}).get("updated_at") or ""),
+                )
+                for bk in oldest[: len(buckets) - _MAX_SIGNAL_HISTORY_BUCKETS]:
+                    buckets.pop(bk, None)
+            snapshot_to_persist = deepcopy(history)
+
+        combined = sorted(
+            [*invalidated_markers, *clean_active],
+            key=lambda m: (str(m.get("date") or ""), 0 if m.get("invalidated") else 1, str(m.get("type") or "")),
+        )
+
+    if snapshot_to_persist is not None:
+        _persist_signal_history(snapshot_to_persist)
+    return combined, clean_active
+
+
 def get_chan_analysis_chart_data(
     query: str,
     period: str = "daily",
     *,
     quote: dict[str, Any] | None = None,
     intraday_count: int = 5000,
+    retain_invalidated: bool = True,
 ) -> dict[str, Any]:
     """生成缠论分析全景数据：K线、MA、MACD、笔、中枢、1/2/3类买卖点标记、自动目标位与止损位。"""
     symbol, market, code = parse_chan_symbol(query)
@@ -1514,23 +1825,7 @@ def get_chan_analysis_chart_data(
 
     freq = Freq.D if period == "daily" else (Freq.F30 if period == "30m" else Freq.F5)
 
-    bars = []
-    for r in df.itertuples():
-        dt = pd.to_datetime(r.date)
-        if dt.tzinfo is not None:
-            dt = dt.tz_localize(None)
-        bars.append(RawBar(
-            symbol=symbol,
-            dt=dt,
-            freq=freq,
-            open=float(r.open),
-            close=float(r.close),
-            high=float(r.high),
-            low=float(r.low),
-            vol=float(r.vol),
-            amount=float(getattr(r, "amount", 0.0) or 0.0)
-        ))
-
+    bars = _build_raw_bars(df, symbol, freq)
     cz = CZSC(bars, max_bi_num=200)
     bis = cz.bi_list
 
@@ -1553,8 +1848,21 @@ def get_chan_analysis_chart_data(
     # 2. 提取中枢（完全基于 czsc.ZS）
     zs_boxes = _extract_czsc_zs_boxes(bis, fmt, digits)
 
-    # 3. 买卖点信号（严格基于 czsc 的分型 FX、笔 BI 与中枢 ZS 生成，锚定笔端点 bi.fx_b）
-    markers = _extract_czsc_structural_markers(bis, zs_boxes, df, fmt, digits)
+    # 3. 买卖点信号（保留已观测但后续跌破/延伸重构失效的信号为半透明留痕；latest_marker 仅取现存有效信号）
+    active_markers = _extract_czsc_structural_markers(bis, zs_boxes, df, fmt, digits)
+    if retain_invalidated:
+        markers, active_markers = _reconcile_chan_signal_history(
+            symbol=symbol,
+            period=period,
+            df=df,
+            freq=freq,
+            fmt=fmt,
+            digits=digits,
+            active_markers=active_markers,
+        )
+    else:
+        markers = [{**dict(m), "status": "active", "invalidated": False} for m in active_markers]
+        active_markers = markers
 
     # 4. 根据当前走势动态推导目标位与止损防守位 (紧贴当前波段，科学实战)
     last_price = float(df["close"].iloc[-1])
@@ -1632,8 +1940,10 @@ def get_chan_analysis_chart_data(
     risk = max(last_price - stop_loss, last_price * 0.02)
     risk_reward = round((t1 - last_price) / max(risk, 0.01), 2)
 
-    # 缠论形态诊断
-    latest_marker = markers[-1] if markers else None
+    # 缠论形态诊断（latest_marker 仅取仍有效信号，不把已失效留痕当活跃触发）
+    latest_marker = active_markers[-1] if active_markers else None
+    invalidated_markers = [m for m in markers if m.get("invalidated")]
+    latest_invalidated = invalidated_markers[-1] if invalidated_markers else None
     current_bi_dir = "向上笔延伸中" if is_up_bi else "向下笔寻找底分型"
     zs_state = "在中枢内部震荡"
     if zs_boxes:
@@ -1648,6 +1958,11 @@ def get_chan_analysis_chart_data(
     summary_text = f"当前{current_bi_dir}，{zs_state}。"
     if latest_marker:
         summary_text += f" 最近信号为【{latest_marker['label']}】({latest_marker['date']})：{latest_marker['desc']}。"
+    elif latest_invalidated:
+        summary_text += (
+            f" 前期【{latest_invalidated['label']}】({latest_invalidated['date']}) 已失效"
+            f"（{latest_invalidated.get('invalidated_reason') or '结构重构失效'}，图中半透明留痕）。"
+        )
 
     kline_list = []
     close_series = list(df["close"])

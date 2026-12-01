@@ -295,7 +295,7 @@ onMounted(() => {
             中证1000: {{ current.close }}
             <span
               class="text-xs font-normal ml-1"
-              :class="(current.breakdown?.macro_trend?.diff_pct ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'"
+              :class="(current.breakdown?.macro_trend?.diff_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
             >
               {{ (current.breakdown?.macro_trend?.diff_pct ?? 0) >= 0 ? '+' : '' }}{{ fmtNum(current.breakdown?.macro_trend?.diff_pct, 1) }}%
             </span>

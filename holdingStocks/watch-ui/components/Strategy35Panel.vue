@@ -629,7 +629,7 @@ onUnmounted(() => {
           </div>
           <div class="mt-1 text-[11px] text-ui-text-3">
             偏离度:
-            <span :class="effectivePayload.current.breakdown.macro_trend.diff_pct < 0 ? 'text-red-400 font-bold' : 'text-emerald-400'">
+            <span :class="effectivePayload.current.breakdown.macro_trend.diff_pct < 0 ? 'text-down font-bold' : 'text-up'">
               {{ effectivePayload.current.breakdown.macro_trend.diff_pct }}%
             </span>
           </div>
@@ -814,13 +814,13 @@ onUnmounted(() => {
         <div class="grid grid-cols-2 gap-2 text-center text-xs">
           <div class="rounded-xl border border-ui-hairline/60 bg-ui-surface/60 p-2.5">
             <div class="text-ui-text-3">全周期最大回撤压降</div>
-            <div class="mt-1 text-base font-bold text-emerald-400">
+            <div class="mt-1 text-base font-bold text-accent">
               -46.7% → -33.9% (缩减12.8%)
             </div>
           </div>
           <div class="rounded-xl border border-ui-hairline/60 bg-ui-surface/60 p-2.5">
             <div class="text-ui-text-3">2025-2026 样本外盲测回撤</div>
-            <div class="mt-1 text-base font-bold text-emerald-400">
+            <div class="mt-1 text-base font-bold text-accent">
               -31.2% → -18.5% (腰斩减损)
             </div>
           </div>
@@ -835,7 +835,7 @@ onUnmounted(() => {
           >
             <div class="flex items-center justify-between font-semibold">
               <span class="text-ui-text">{{ b.name }}</span>
-              <span class="font-mono text-emerald-400 font-bold">避险超额 {{ b.alpha }}</span>
+              <span class="font-mono text-up font-bold">避险超额 {{ b.alpha }}</span>
             </div>
             <div class="mt-1 flex items-center justify-between text-[11px] text-ui-text-3">
               <span>区间: {{ b.period }}</span>

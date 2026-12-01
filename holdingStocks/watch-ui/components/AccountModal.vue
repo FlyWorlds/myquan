@@ -285,7 +285,7 @@ async function handleDelete() {
             <div>
               <div class="flex justify-between text-[11px] text-ui-text-3 mb-1">
                 <span>严格止损线:</span>
-                <span class="font-bold text-ui-success">{{ (form.risk_rules.stop_loss_pct * 100).toFixed(1) }}%</span>
+                <span class="font-bold text-down">{{ (form.risk_rules.stop_loss_pct * 100).toFixed(1) }}%</span>
               </div>
               <input
                 v-model.number="form.risk_rules.stop_loss_pct"
@@ -293,7 +293,7 @@ async function handleDelete() {
                 min="-0.20"
                 max="-0.02"
                 step="0.01"
-                class="w-full accent-ui-success"
+                class="w-full accent-[#22c55e]"
               />
             </div>
             <div>

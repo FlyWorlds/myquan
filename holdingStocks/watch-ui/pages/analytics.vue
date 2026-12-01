@@ -550,9 +550,9 @@ function fmtSigned(v?: number | null, d = 2) {
       <div class="card p-4 space-y-1">
         <div class="flex items-center justify-between text-xs text-ui-text-2">
           <span>历史最大回撤 (MDD)</span>
-          <span class="rounded bg-ui-danger/15 px-1 text-[10px] text-ui-danger">风控基线</span>
+          <span class="rounded bg-down/15 px-1 text-[10px] text-down">风控基线</span>
         </div>
-        <div class="sensitive text-xl font-bold tabular-nums text-ui-danger">
+        <div class="sensitive text-xl font-bold tabular-nums text-down">
           -{{ (seriesData.maxDrawdown * 100).toFixed(2) }}%
         </div>
         <div class="text-xs text-ui-text-3 tabular-nums">
@@ -563,7 +563,7 @@ function fmtSigned(v?: number | null, d = 2) {
       <!-- 4. 当前回撤水平 -->
       <div class="card p-4 space-y-1">
         <span class="text-xs text-ui-text-2">当前距峰值回撤</span>
-        <div class="sensitive text-xl font-bold tabular-nums" :class="seriesData.currentDrawdown > 0.05 ? 'text-ui-danger' : 'text-accent'">
+        <div class="sensitive text-xl font-bold tabular-nums" :class="seriesData.currentDrawdown > 0.05 ? 'text-down' : 'text-accent'">
           -{{ (seriesData.currentDrawdown * 100).toFixed(2) }}%
         </div>
         <div class="text-xs text-ui-text-3 tabular-nums">
@@ -673,7 +673,7 @@ function fmtSigned(v?: number | null, d = 2) {
             <span class="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent">执行坚决</span>
           </div>
           <div class="text-xs leading-relaxed text-ui-text-2">
-            历史单笔最大亏损为 <b class="text-ui-danger tabular-nums">¥{{ fmt(stats.maxSingleLoss) }}</b>（来自 {{ stats.maxSingleLossStock || '个股' }}），占 30 万本金比例仅为 <b class="text-ui-danger tabular-nums">{{ Math.abs(stats.maxSingleLoss / baseCapital * 100).toFixed(2) }}%</b>。
+            历史单笔最大亏损为 <b class="text-down tabular-nums">¥{{ fmt(stats.maxSingleLoss) }}</b>（来自 {{ stats.maxSingleLossStock || '个股' }}），占 30 万本金比例仅为 <b class="text-down tabular-nums">{{ Math.abs(stats.maxSingleLoss / baseCapital * 100).toFixed(2) }}%</b>。
             无恶性大亏与单票深套，表明“成本-1%保护与低开开盘保护”风控规则被忠实执行。
           </div>
         </div>
@@ -685,7 +685,7 @@ function fmtSigned(v?: number | null, d = 2) {
             <span class="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-semibold text-accent">控制良好</span>
           </div>
           <div class="text-xs leading-relaxed text-ui-text-2">
-            历史最大回撤为 <b class="text-ui-danger tabular-nums">-{{ (seriesData.maxDrawdown * 100).toFixed(2) }}%</b>，处于低中度稳健区间。
+            历史最大回撤为 <b class="text-down tabular-nums">-{{ (seriesData.maxDrawdown * 100).toFixed(2) }}%</b>，处于低中度稳健区间。
             当前距历史最高资产仅回撤 <b class="text-accent tabular-nums">-{{ (seriesData.currentDrawdown * 100).toFixed(2) }}%</b>，修复迅速，账户整体净值持续保持在历史高位附近运行。
           </div>
         </div>

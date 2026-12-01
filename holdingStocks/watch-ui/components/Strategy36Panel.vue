@@ -548,7 +548,7 @@ onUnmounted(() => {
           </div>
           <div class="mt-1 text-[11px] text-ui-text-3">
             偏离度:
-            <span :class="effectivePayload.current.breakdown.cyb_trend.diff_pct < 0 ? 'text-red-400 font-bold' : 'text-emerald-400'">
+            <span :class="effectivePayload.current.breakdown.cyb_trend.diff_pct < 0 ? 'text-down font-bold' : 'text-up'">
               {{ effectivePayload.current.breakdown.cyb_trend.diff_pct }}%
             </span>
           </div>

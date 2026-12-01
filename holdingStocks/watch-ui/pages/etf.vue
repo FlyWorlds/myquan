@@ -407,11 +407,11 @@ function categoryBadgeClass(cat: string): string {
         </div>
         <div class="card p-4 rounded-xl border border-ui-hairline bg-ui-surface">
           <p class="text-xs text-ui-text-3">上涨标的</p>
-          <p class="mt-2 text-2xl font-bold font-mono text-ui-danger">{{ stats.up }} <span class="text-xs font-normal text-ui-text-3">只</span></p>
+          <p class="mt-2 text-2xl font-bold font-mono text-up">{{ stats.up }} <span class="text-xs font-normal text-ui-text-3">只</span></p>
         </div>
         <div class="card p-4 rounded-xl border border-ui-hairline bg-ui-surface">
           <p class="text-xs text-ui-text-3">下跌标的</p>
-          <p class="mt-2 text-2xl font-bold font-mono text-ui-success">{{ stats.down }} <span class="text-xs font-normal text-ui-text-3">只</span></p>
+          <p class="mt-2 text-2xl font-bold font-mono text-down">{{ stats.down }} <span class="text-xs font-normal text-ui-text-3">只</span></p>
         </div>
         <div class="card p-4 rounded-xl border border-ui-hairline bg-ui-surface">
           <p class="text-xs text-ui-text-3">自选关注</p>
@@ -421,7 +421,7 @@ function categoryBadgeClass(cat: string): string {
           <p class="text-xs text-ui-text-3">板块平均涨跌</p>
           <p
             class="mt-2 text-2xl font-bold font-mono"
-            :class="Number(stats.avgChg) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+            :class="Number(stats.avgChg) >= 0 ? 'text-up' : 'text-down'"
           >
             {{ Number(stats.avgChg) >= 0 ? '+' : '' }}{{ stats.avgChg }}%
           </p>
@@ -577,7 +577,7 @@ function categoryBadgeClass(cat: string): string {
                 <!-- 最新价 (ETF 统一保留 3 位小数) -->
                 <td
                   class="px-3 py-3 text-right font-bold text-sm tabular-nums"
-                  :class="(row.change_pct ?? 0) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+                  :class="(row.change_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
                 >
                   ¥{{ row.last_price != null ? row.last_price.toFixed(3) : '—' }}
                 </td>
@@ -585,7 +585,7 @@ function categoryBadgeClass(cat: string): string {
                 <!-- 涨跌幅 -->
                 <td
                   class="px-3 py-3 text-right font-bold tabular-nums"
-                  :class="(row.change_pct ?? 0) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+                  :class="(row.change_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
                 >
                   {{ (row.change_pct ?? 0) >= 0 ? '+' : '' }}{{ row.change_pct != null ? row.change_pct.toFixed(2) : '0.00' }}%
                 </td>
@@ -658,11 +658,11 @@ function categoryBadgeClass(cat: string): string {
           <div class="flex items-center gap-4 text-xs font-mono">
             <div class="rounded-xl border border-ui-hairline bg-ui-surface p-2.5 text-center">
               <div class="text-ui-text-3">风格领涨标的</div>
-              <div class="text-sm font-bold text-ui-danger mt-0.5">{{ rotationData?.leader_style || '—' }}</div>
+              <div class="text-sm font-bold text-up mt-0.5">{{ rotationData?.leader_style || '—' }}</div>
             </div>
             <div class="rounded-xl border border-ui-hairline bg-ui-surface p-2.5 text-center">
               <div class="text-ui-text-3">跨资产首选</div>
-              <div class="text-sm font-bold text-emerald-400 mt-0.5">{{ rotationData?.leader_asset || '—' }}</div>
+              <div class="text-sm font-bold text-up mt-0.5">{{ rotationData?.leader_asset || '—' }}</div>
             </div>
           </div>
         </div>
@@ -706,7 +706,7 @@ function categoryBadgeClass(cat: string): string {
               </div>
 
               <div class="text-right">
-                <div class="font-bold text-sm font-mono" :class="item.change_pct >= 0 ? 'text-ui-danger' : 'text-ui-success'">
+                <div class="font-bold text-sm font-mono" :class="item.change_pct >= 0 ? 'text-up' : 'text-down'">
                   {{ item.change_pct >= 0 ? '+' : '' }}{{ item.change_pct }}%
                 </div>
                 <div class="flex items-center justify-end gap-1.5 mt-0.5">
@@ -764,7 +764,7 @@ function categoryBadgeClass(cat: string): string {
               </div>
 
               <div class="text-right">
-                <div class="font-bold text-sm font-mono" :class="item.change_pct >= 0 ? 'text-ui-danger' : 'text-ui-success'">
+                <div class="font-bold text-sm font-mono" :class="item.change_pct >= 0 ? 'text-up' : 'text-down'">
                   {{ item.change_pct >= 0 ? '+' : '' }}{{ item.change_pct }}%
                 </div>
                 <div class="flex items-center justify-end gap-1.5 mt-0.5">
@@ -876,7 +876,7 @@ function categoryBadgeClass(cat: string): string {
             </div>
             <div class="mt-2">
               <span class="text-ui-text-3">下一批触发价</span>
-              <div class="font-bold text-emerald-400 mt-0.5">
+              <div class="font-bold text-accent mt-0.5">
                 {{ plan.next_trigger_price != null ? `¥${plan.next_trigger_price.toFixed(3)}` : '已完成' }}
               </div>
             </div>

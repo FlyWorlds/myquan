@@ -221,7 +221,7 @@ function fmtYuan(val: number | null | undefined): string {
 
 function colorCls(val: number | null | undefined): string {
   if (val == null || !Number.isFinite(val) || val === 0) return 'text-ui-text-2'
-  return val > 0 ? 'text-ui-danger' : 'text-emerald-400'
+  return val > 0 ? 'text-up' : 'text-down'
 }
 
 function jumpToChan(etf: NationalTeamEtfRow) {
@@ -1014,8 +1014,8 @@ onBeforeUnmount(() => {
               <tbody class="divide-y divide-ui-hairline font-mono">
                 <tr v-for="g in selectedEtf.gmbd_history.slice(0, 6)" :key="g.date">
                   <td class="py-1.5 text-ui-text-2">{{ g.date }}</td>
-                  <td class="py-1.5 text-right text-ui-danger">{{ fmtNum(g.purchase_yi, 2, '亿') }}</td>
-                  <td class="py-1.5 text-right text-emerald-400">{{ fmtNum(g.redemption_yi, 2, '亿') }}</td>
+                  <td class="py-1.5 text-right text-up">{{ fmtNum(g.purchase_yi, 2, '亿') }}</td>
+                  <td class="py-1.5 text-right text-down">{{ fmtNum(g.redemption_yi, 2, '亿') }}</td>
                   <td class="py-1.5 text-right text-ui-text">{{ fmtNum(g.end_shares_yi, 2, '亿') }}</td>
                   <td class="py-1.5 text-right text-amber-300">{{ fmtNum(g.end_asset_yi, 2, '亿') }}</td>
                 </tr>

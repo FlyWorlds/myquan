@@ -60,10 +60,10 @@ function shift(n: number) { if (mode.value === 'month') year.value += n; else { 
     </div>
     <div v-else-if="!chart" class="grid gap-1" :style="{ gridTemplateColumns: `repeat(${mode === 'day' ? 7 : 4}, minmax(0,1fr))` }">
       <template v-if="mode === 'day'"><div v-for="d in ['日','一','二','三','四','五','六']" :key="d" class="text-center py-2">{{ d }}</div></template>
-      <div v-for="(cell, i) in cells" :key="i" class="min-h-24 p-2 text-center rounded" :style="{ background: value(cell) == null || value(cell) === 0 ? 'transparent' : value(cell) > 0 ? '#f46b60' : '#6c8cdb', color: value(cell) ? 'white' : '' }">
+      <div v-for="(cell, i) in cells" :key="i" class="min-h-24 p-2 text-center rounded" :style="{ background: value(cell) == null || value(cell) === 0 ? 'transparent' : value(cell) > 0 ? '#ef4444' : '#22c55e', color: value(cell) ? 'white' : '' }">
         <div>{{ cell.label }}</div><div v-if="cell.label" class="mt-3 text-xs sm:text-base">{{ fmt(value(cell)) }}<span v-if="percent && cell.partial" class="block text-xs">部分记录</span></div>
       </div>
     </div>
-    <div v-else class="space-y-2"><div v-for="(cell, i) in cells.filter(c => c.label)" :key="i" class="flex gap-3 items-center"><span class="w-12">{{ cell.label }}</span><div class="h-5" :style="{ width: `${Math.min(75, Math.abs(Number(value(cell) || 0)) / Math.max(1, ...cells.map(c => Math.abs(Number(value(c) || 0)))) * 75)}%`, background: Number(value(cell)) > 0 ? '#f46b60' : '#6c8cdb' }"/><span>{{ fmt(value(cell)) }}{{ percent && cell.partial ? '（部分记录）' : '' }}</span></div></div>
+    <div v-else class="space-y-2"><div v-for="(cell, i) in cells.filter(c => c.label)" :key="i" class="flex gap-3 items-center"><span class="w-12">{{ cell.label }}</span><div class="h-5" :style="{ width: `${Math.min(75, Math.abs(Number(value(cell) || 0)) / Math.max(1, ...cells.map(c => Math.abs(Number(value(c) || 0)))) * 75)}%`, background: Number(value(cell)) > 0 ? '#ef4444' : '#22c55e' }"/><span>{{ fmt(value(cell)) }}{{ percent && cell.partial ? '（部分记录）' : '' }}</span></div></div>
   </main>
 </template>

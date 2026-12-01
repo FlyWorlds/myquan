@@ -776,13 +776,13 @@ onBeforeUnmount(() => {
                   </td>
                   <td
                     class="px-3 py-2.5 text-right font-bold text-sm tabular-nums"
-                    :class="(stk.change_pct ?? 0) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+                    :class="(stk.change_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
                   >
                     {{ stk.last_price != null && stk.last_price > 0 ? `¥${Number(stk.last_price).toFixed(2)}` : '—' }}
                   </td>
                   <td
                     class="px-3 py-2.5 text-right font-bold tabular-nums"
-                    :class="(stk.change_pct ?? 0) >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+                    :class="(stk.change_pct ?? 0) >= 0 ? 'text-up' : 'text-down'"
                   >
                     {{ stk.change_pct != null ? `${stk.change_pct >= 0 ? '+' : ''}${Number(stk.change_pct).toFixed(2)}%` : '—' }}
                   </td>
@@ -869,7 +869,7 @@ onBeforeUnmount(() => {
                 class="cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
                 :class="
                   selectedPeriods.includes(p.key)
-                    ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-300'
+                    ? 'border-accent/60 bg-accent/20 text-accent'
                     : 'border-ui-hairline bg-ui-surface text-ui-text-2 hover:text-ui-text'
                 "
                 @click="toggleSelection('periods', p.key)"
@@ -889,7 +889,7 @@ onBeforeUnmount(() => {
                 class="cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors"
                 :class="
                   selectedBuyTypes.includes(b.key)
-                    ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-300'
+                    ? 'border-red-500/60 bg-red-500/20 text-red-300'
                     : 'border-ui-hairline bg-ui-surface text-ui-text-2 hover:text-ui-text'
                 "
                 @click="toggleSelection('buy_types', b.key)"
@@ -1276,7 +1276,7 @@ onBeforeUnmount(() => {
                         <span
                           v-for="sig in item.matched_signals"
                           :key="`${sig.period}_${sig.signal_type}`"
-                          class="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300"
+                          class="rounded border border-red-500/40 bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-300"
                           :title="`${sig.signal_date} ${sig.desc || ''}`"
                         >
                           {{ sig.period_label }} · {{ sig.signal_label }}<template v-if="sig.days_ago != null"> ({{ sig.days_ago === 0 ? '当日' : `${sig.days_ago}日前` }})</template>
@@ -1286,13 +1286,13 @@ onBeforeUnmount(() => {
                     </td>
                     <td
                       class="px-3 py-2.5 text-right font-bold text-sm tabular-nums"
-                      :class="item.change_pct >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+                      :class="item.change_pct >= 0 ? 'text-up' : 'text-down'"
                     >
                       ¥{{ Number(item.last_price).toFixed(2) }}
                     </td>
                     <td
                       class="px-3 py-2.5 text-right font-bold tabular-nums"
-                      :class="item.change_pct >= 0 ? 'text-ui-danger' : 'text-ui-success'"
+                      :class="item.change_pct >= 0 ? 'text-up' : 'text-down'"
                     >
                       {{ item.change_pct >= 0 ? '+' : '' }}{{ Number(item.change_pct).toFixed(2) }}%
                     </td>
@@ -1302,15 +1302,15 @@ onBeforeUnmount(() => {
                     <td class="px-2 py-2.5 text-right text-amber-300 tabular-nums">
                       {{ item.turnover_pct }}%
                     </td>
-                    <td class="px-2 py-2.5 text-right text-emerald-300 tabular-nums">
+                    <td class="px-2 py-2.5 text-right text-ui-text-2 tabular-nums">
                       {{ item.volatility_pct }}%
                     </td>
                     <td class="px-2 py-2.5 text-right text-ui-text font-medium tabular-nums font-sans">
                       {{ item.amount_yi != null && item.amount_yi > 0 ? `${Number(item.amount_yi).toFixed(2)} 亿` : '—' }}
                     </td>
                     <td class="px-2 py-2.5 text-right text-[11px] tabular-nums">
-                      <div v-if="item.target1" class="text-emerald-400">¥{{ Number(item.target1).toFixed(2) }}</div>
-                      <div v-if="item.stop_loss" class="text-rose-400">¥{{ Number(item.stop_loss).toFixed(2) }}</div>
+                      <div v-if="item.target1" class="text-up">¥{{ Number(item.target1).toFixed(2) }}</div>
+                      <div v-if="item.stop_loss" class="text-down">¥{{ Number(item.stop_loss).toFixed(2) }}</div>
                     </td>
                     <td class="py-2.5 pl-3 pr-4 text-center font-sans" @click.stop>
                       <div class="inline-flex items-center gap-1.5">
